@@ -715,7 +715,7 @@ export function PlayerArena({ roomCode }: { roomCode: string }) {
                 <div className="border-[3px] border-ink bg-mint px-4 py-3 text-center font-display text-base uppercase text-ink">
                   Answer locked in
                   <span className="mt-1 block font-sans text-xs normal-case">
-                    The right answer shows when the timer ends.
+                    The right answer shows once everyone has answered or time runs out.
                   </span>
                 </div>
               )}

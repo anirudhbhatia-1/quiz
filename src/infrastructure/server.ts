@@ -25,7 +25,7 @@ export interface QuizServerOptions {
   trustProxy?: boolean | number | string;
   staticDir?: string;
   maxActiveRooms?: number;
-  /** Reveal as soon as every player has answered. Off by default: the answer shows when the timer ends. */
+  /** Reveal as soon as every online player has answered (default). When false, rounds always run to the timer. */
   closeWhenAllAnswered?: boolean;
 }
 
@@ -82,8 +82,8 @@ export function createQuizServer(options?: QuizServerOptions): QuizServerInstanc
 
   roomEngine = new RoomEngine(createSocketBroadcaster(io), clock, {
     maxActiveRooms: options?.maxActiveRooms,
-    // Reveal only when the timer ends (or the host ends the round), never as soon as everyone answers.
-    closeWhenAllAnswered: options?.closeWhenAllAnswered ?? false,
+    // Reveal once every online player has answered; otherwise when the timer ends or the host ends the round.
+    closeWhenAllAnswered: options?.closeWhenAllAnswered ?? true,
     onQuestionClosed: (info) => console.log(JSON.stringify({ event: 'question_closed', ...info })),
   });
 
