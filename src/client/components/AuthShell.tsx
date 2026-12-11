@@ -167,6 +167,10 @@ function friendlyError(error: AuthError, mode: Mode): string {
     case 'email_address_invalid':
       return 'Enter a valid email address.';
     case 'over_email_send_rate_limit':
+      // Supabase's built-in mailer allows only a few emails per hour per project.
+      return "We couldn't send the email: the hourly email limit was reached. Try again later.";
+    case 'email_address_not_authorized':
+      return "This LiveQuiz can't email that address yet. Ask the host admin to set up email sending.";
     case 'over_request_rate_limit':
       return 'Too many attempts. Wait a minute and try again.';
     case 'signup_disabled':
