@@ -1,0 +1,14 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "lib": ["ES2023"],
+    "rootDir": "src",
+    "outDir": "dist/server",
+    "noEmit": false,
+    "types": ["node"]
+  },
+  "include": ["src/domain/**/*", "src/application/**/*", "src/infrastructure/**/*"],
+  "exclude": ["src/client/**/*", "tests/**/*"]
+}
