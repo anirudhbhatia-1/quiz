@@ -209,6 +209,8 @@ export class RoomEngine {
     const authRes = this.authHost(room, params.hostToken);
     if (!authRes.ok) return authRes;
 
+    this.releaseSocketIfBoundElsewhere(params.socketId, room.roomCode, 'host');
+
     const previousSocketId = room.hostSocketId;
     if (previousSocketId && previousSocketId !== params.socketId) {
       this.socketIndex.delete(previousSocketId);
@@ -242,6 +244,8 @@ export class RoomEngine {
       if (!player || player.kicked) {
         return fail('PLAYER_KICKED');
       }
+
+      this.releaseSocketIfBoundElsewhere(params.socketId, room.roomCode, 'player', player.playerId);
 
       const previousSocketId = player.socketId;
       if (previousSocketId && previousSocketId !== params.socketId) {
@@ -295,6 +299,8 @@ export class RoomEngine {
     if (nonKicked.some((existing) => existing.normalizedName === normalizedName)) {
       return fail('DUPLICATE_NAME');
     }
+
+    this.releaseSocketIfBoundElsewhere(params.socketId, room.roomCode, 'player');
 
     const playerId = randomUUID();
     const sessionToken = randomBytes(24).toString('hex');
@@ -651,6 +657,24 @@ export class RoomEngine {
     this.emitRoster(room);
 
     return { ok: true, value: { phase: 'FINISHED' } };
+  }
+
+  private releaseSocketIfBoundElsewhere(
+    socketId: string,
+    targetRoomCode: string,
+    targetRole: 'host' | 'player',
+    targetPlayerId?: string,
+  ): void {
+    const existing = this.socketIndex.get(socketId);
+    if (!existing) return;
+    if (
+      existing.roomCode === targetRoomCode &&
+      existing.role === targetRole &&
+      existing.playerId === targetPlayerId
+    ) {
+      return;
+    }
+    this.handleDisconnect(socketId);
   }
 
   private getRoom(code: string): Result<LiveRoom> {
