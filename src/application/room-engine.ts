@@ -503,29 +503,154 @@ export class RoomEngine {
     };
   }
 
-  // Gameplay methods implemented in Task 6; declared cleanly here so Task 5 hydration compiles
-  startGame(_params: { roomCode: string; hostToken: string }): Result<{ started: true }> {
-    return fail('INVALID_PHASE');
+  startGame(params: { roomCode: string; hostToken: string }): Result<{ started: true }> {
+    const roomRes = this.getRoom(params.roomCode);
+    if (!roomRes.ok) return roomRes;
+    const room = roomRes.value;
+
+    const authRes = this.authHost(room, params.hostToken);
+    if (!authRes.ok) return authRes;
+
+    if (room.phase !== 'LOBBY') {
+      return fail('INVALID_PHASE');
+    }
+    if (this.nonKickedPlayers(room).length < 1) {
+      return fail('NO_PLAYERS');
+    }
+
+    room.lastActivityEpochMs = this.clock.nowEpoch();
+    this.openQuestion(room, 0);
+    return { ok: true, value: { started: true } };
   }
 
-  submitAnswer(_params: {
+  submitAnswer(params: {
     roomCode: string;
     sessionToken: string;
     questionIndex: number;
     optionIndex: number;
   }): Result<AnswerAccepted> {
-    return fail('INVALID_PHASE');
+    const roomRes = this.getRoom(params.roomCode);
+    if (!roomRes.ok) return roomRes;
+    const room = roomRes.value;
+
+    const playerId = room.playerIdByToken.get(params.sessionToken);
+    if (!playerId) {
+      return fail('INVALID_SESSION');
+    }
+    const player = room.players.get(playerId);
+    if (!player || player.kicked) {
+      return fail('PLAYER_KICKED');
+    }
+
+    if (room.phase === 'LOBBY' || room.phase === 'FINISHED') {
+      return fail('INVALID_PHASE');
+    }
+    if (params.questionIndex !== room.currentQuestionIndex) {
+      return fail('STALE_QUESTION');
+    }
+    if (room.phase === 'QUESTION_REVEAL') {
+      return fail('ANSWER_WINDOW_CLOSED');
+    }
+
+    const q = this.currentQuestion(room);
+    if (!q || params.optionIndex < 0 || params.optionIndex >= q.options.length) {
+      return fail('VALIDATION_ERROR', 'Invalid option index for this question.');
+    }
+
+    const key = submissionKey(params.questionIndex, player.playerId);
+    if (room.submissions.has(key)) {
+      return fail('ALREADY_ANSWERED');
+    }
+
+    const rawElapsed = this.clock.nowMono() - room.questionOpenedMonoMs;
+    if (rawElapsed > room.questionTimeLimitMs + LATE_GRACE_MS) {
+      return fail('ANSWER_WINDOW_CLOSED');
+    }
+
+    const elapsedMs = Math.min(Math.max(Math.round(rawElapsed), 0), room.questionTimeLimitMs);
+    const isCorrect = params.optionIndex === q.correctIndex;
+    const pointsAwarded = calculateQuestionScore({
+      isCorrect,
+      elapsedMs,
+      timeLimitMs: room.questionTimeLimitMs,
+    });
+
+    room.submissions.set(key, {
+      questionIndex: params.questionIndex,
+      playerId: player.playerId,
+      optionIndex: params.optionIndex,
+      elapsedMs,
+      isCorrect,
+      pointsAwarded,
+      receivedMonoMs: this.clock.nowMono(),
+    });
+    room.lastActivityEpochMs = this.clock.nowEpoch();
+
+    this.emitProgress(room);
+    this.maybeAutoClose(room);
+
+    return {
+      ok: true,
+      value: {
+        accepted: true,
+        questionIndex: params.questionIndex,
+        optionIndex: params.optionIndex,
+      },
+    };
   }
 
-  endQuestion(_params: { roomCode: string; hostToken: string }): Result<{ closed: true }> {
-    return fail('INVALID_PHASE');
+  endQuestion(params: { roomCode: string; hostToken: string }): Result<{ closed: true }> {
+    const roomRes = this.getRoom(params.roomCode);
+    if (!roomRes.ok) return roomRes;
+    const room = roomRes.value;
+
+    const authRes = this.authHost(room, params.hostToken);
+    if (!authRes.ok) return authRes;
+
+    if (room.phase !== 'QUESTION_ACTIVE') {
+      return fail('INVALID_PHASE');
+    }
+
+    room.lastActivityEpochMs = this.clock.nowEpoch();
+    this.closeActiveQuestion(room, 'host');
+    return { ok: true, value: { closed: true } };
   }
 
-  nextQuestion(_params: {
+  nextQuestion(params: {
     roomCode: string;
     hostToken: string;
   }): Result<{ phase: 'QUESTION_ACTIVE' | 'FINISHED' }> {
-    return fail('INVALID_PHASE');
+    const roomRes = this.getRoom(params.roomCode);
+    if (!roomRes.ok) return roomRes;
+    const room = roomRes.value;
+
+    const authRes = this.authHost(room, params.hostToken);
+    if (!authRes.ok) return authRes;
+
+    if (room.phase !== 'QUESTION_REVEAL') {
+      return fail('INVALID_PHASE');
+    }
+
+    room.lastActivityEpochMs = this.clock.nowEpoch();
+
+    if (room.currentQuestionIndex < room.quizSnapshot.questions.length - 1) {
+      this.openQuestion(room, room.currentQuestionIndex + 1);
+      return { ok: true, value: { phase: 'QUESTION_ACTIVE' } };
+    }
+
+    room.phase = 'FINISHED';
+    room.finishedAtEpochMs = this.clock.nowEpoch();
+
+    const ranked = this.standings(room);
+    this.broadcaster.toHostFinished(room.roomCode, this.buildHostFinished(room, ranked));
+    for (const player of this.nonKickedPlayers(room)) {
+      if (player.connected && player.socketId) {
+        this.broadcaster.toPlayerFinished(player.socketId, this.buildFinalResult(room, player, ranked));
+      }
+    }
+    this.emitRoster(room);
+
+    return { ok: true, value: { phase: 'FINISHED' } };
   }
 
   private getRoom(code: string): Result<LiveRoom> {
@@ -641,8 +766,93 @@ export class RoomEngine {
     });
   }
 
-  private maybeAutoClose(_room: LiveRoom): void {
-    // Implemented in Task 6
+  private openQuestion(room: LiveRoom, index: number): void {
+    const q = room.quizSnapshot.questions[index];
+    if (!q) {
+      throw new Error(`Invalid question index ${index}`);
+    }
+    room.phase = 'QUESTION_ACTIVE';
+    room.currentQuestionIndex = index;
+    room.lastReveal = null;
+    room.questionTimeLimitMs = q.timeLimitSec * 1000;
+    room.questionOpenedMonoMs = this.clock.nowMono();
+    room.roundTimer = this.clock.setTimeout(
+      () => this.closeActiveQuestion(room, 'timer'),
+      room.questionTimeLimitMs + LATE_GRACE_MS,
+    );
+
+    const playerPayload = this.buildPlayerQuestion(room);
+    const hostPayload = this.buildHostQuestion(room);
+    if (playerPayload) {
+      this.broadcaster.toPlayersQuestion(room.roomCode, playerPayload);
+    }
+    if (hostPayload) {
+      this.broadcaster.toHostQuestion(room.roomCode, hostPayload);
+    }
+  }
+
+  private maybeAutoClose(room: LiveRoom): void {
+    if (room.phase !== 'QUESTION_ACTIVE') return;
+    const connected = this.connectedNonKickedPlayers(room);
+    if (
+      connected.length >= 1 &&
+      connected.every((player) =>
+        room.submissions.has(submissionKey(room.currentQuestionIndex, player.playerId)),
+      )
+    ) {
+      this.closeActiveQuestion(room, 'all_answered');
+    }
+  }
+
+  private closeActiveQuestion(room: LiveRoom, _reason: 'timer' | 'all_answered' | 'host'): void {
+    if (room.phase !== 'QUESTION_ACTIVE') return;
+
+    if (room.roundTimer) {
+      this.clock.clearTimeout(room.roundTimer);
+      room.roundTimer = null;
+    }
+    room.phase = 'QUESTION_REVEAL';
+
+    const q = this.currentQuestion(room)!;
+    const optionCounts = Array.from({ length: q.options.length }, () => 0);
+    const nonKicked = this.nonKickedPlayers(room);
+    let answeredCount = 0;
+
+    for (const player of nonKicked) {
+      const sub = room.submissions.get(submissionKey(room.currentQuestionIndex, player.playerId));
+      const points = sub?.pointsAwarded ?? 0;
+      player.score += points;
+      player.lastRoundPoints = points;
+      if (sub) {
+        answeredCount += 1;
+        optionCounts[sub.optionIndex] = (optionCounts[sub.optionIndex] ?? 0) + 1;
+        if (sub.isCorrect) {
+          player.correctCount += 1;
+          player.totalCorrectResponseMs += sub.elapsedMs;
+        }
+      }
+    }
+
+    room.lastReveal = {
+      questionIndex: room.currentQuestionIndex,
+      optionCounts,
+      unansweredCount: nonKicked.length - answeredCount,
+    };
+
+    const ranked = this.standings(room);
+    const hostReveal = this.buildHostReveal(room);
+    if (hostReveal) {
+      this.broadcaster.toHostReveal(room.roomCode, hostReveal);
+    }
+
+    for (const player of nonKicked) {
+      if (player.connected && player.socketId) {
+        this.broadcaster.toPlayerRoundResult(
+          player.socketId,
+          this.buildRoundResult(room, player, ranked),
+        );
+      }
+    }
   }
 
   private destroyRoom(room: LiveRoom, reason: string): void {
