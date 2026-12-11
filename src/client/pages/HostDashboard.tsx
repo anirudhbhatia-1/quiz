@@ -1,10 +1,11 @@
-import { Download, Upload } from 'lucide-react';
+import { Download, FileSpreadsheet, Upload } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type ChangeEvent } from 'react';
 import type { QuizRecord, QuizSummary } from '../../domain/types.js';
 import { ApiError, apiFetch } from '../lib/api.js';
 import { getErrorMessage } from '../lib/errors.js';
 import { downloadText, slugify } from '../lib/csv.js';
 import { formatDuration, formatQuestionCount, formatUpdatedAt } from '../lib/format.js';
+import { parseQuizCsv, quizCsvTemplate, stashImportDraft } from '../lib/quizCsv.js';
 import { parseQuizFile, toQuizExportFile } from '../lib/quizFile.js';
 import { toast } from '../lib/toast.js';
 import { useDocumentTitle } from '../lib/useDocumentTitle.js';
@@ -66,6 +67,17 @@ export function HostDashboard() {
     setNotice(null);
     setImporting(true);
     try {
+      // Spreadsheets open in the editor for review; nothing is saved until the host clicks Save.
+      if (/\.(csv|tsv|txt)$/i.test(file.name) || /csv|tab-separated/.test(file.type)) {
+        const csv = parseQuizCsv(await file.text(), file.name);
+        if (!csv.ok) {
+          setActionError(csv.message);
+          return;
+        }
+        stashImportDraft({ ...csv.draft, fileName: file.name });
+        navigate('/host/quizzes/new?import');
+        return;
+      }
       const parsed = parseQuizFile(await file.text());
       if (!parsed.ok) {
         setActionError(parsed.message);
@@ -188,12 +200,15 @@ export function HostDashboard() {
           <div>
             <h1 className="text-4xl uppercase leading-none text-ink sm:text-5xl">Your quizzes</h1>
             <p className="text-sm font-medium text-muted mt-2">Host live 50-player synchronized quizzes</p>
+            <p className="text-xs text-muted mt-1">
+              Import a spreadsheet (CSV, one question per row) or a LiveQuiz export (.json).
+            </p>
           </div>
           <div className="flex flex-wrap items-center gap-3">
             <input
               ref={fileInputRef}
               type="file"
-              accept="application/json,.json"
+              accept=".csv,text/csv,.tsv,.txt,application/json,.json"
               className="sr-only"
               tabIndex={-1}
               aria-hidden="true"
@@ -207,6 +222,17 @@ export function HostDashboard() {
             >
               <Upload className="h-4 w-4" aria-hidden="true" />
               {importing ? 'Importing...' : 'Import quiz'}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                downloadText('livequiz-template.csv', quizCsvTemplate(), 'text/csv;charset=utf-8');
+                toast('Template downloaded: one question per row');
+              }}
+              className="min-h-[44px] inline-flex items-center gap-2 border-2 border-ink bg-card hover:bg-sun px-4 py-2 text-sm font-medium text-ink cursor-pointer"
+            >
+              <FileSpreadsheet className="h-4 w-4" aria-hidden="true" />
+              CSV template
             </button>
             <Link
               href="/join"

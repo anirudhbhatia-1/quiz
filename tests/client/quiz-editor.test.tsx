@@ -187,4 +187,37 @@ describe('QuizEditor', () => {
     expect(onCancel).not.toHaveBeenCalled();
     expect(screen.getByText(/discard changes\?/i)).toBeInTheDocument();
   });
+
+  it('opens a spreadsheet import as an unsaved draft: summary, notes, problems highlighted, cancel asks first', async () => {
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    const onCancel = vi.fn();
+    render(
+      <QuizEditor
+        initialQuiz={{
+          title: 'Imported',
+          questions: [
+            { prompt: '', options: ['Venus', 'Mars'], correctIndex: 0, timeLimitSec: 20 },
+            { prompt: 'Ok?', options: ['Yes', 'No'], correctIndex: 1, timeLimitSec: Number.NaN },
+          ],
+        }}
+        importInfo={{ fileName: 'space.csv', notes: ['Row 2: no correct answer given, so A is selected. Check it.'] }}
+        onSave={onSave}
+        onCancel={onCancel}
+      />,
+    );
+
+    expect(screen.getByRole('heading', { name: /review import/i })).toBeInTheDocument();
+    const summary = screen.getByRole('region', { name: /import summary/i });
+    expect(summary).toHaveTextContent('Imported 2 questions from space.csv');
+    expect(summary).toHaveTextContent('Row 2: no correct answer given');
+
+    // Problems are flagged immediately, without pressing Save.
+    await waitFor(() => expect(screen.getByLabelText(/question 1 prompt/i)).toHaveAttribute('aria-invalid', 'true'));
+    expect(screen.getByText(/fix \d+ problems? before saving/i)).toBeInTheDocument();
+
+    // Unsaved from the start: Cancel asks before throwing the import away.
+    fireEvent.click(screen.getByRole('button', { name: /^cancel$/i }));
+    expect(onCancel).not.toHaveBeenCalled();
+    expect(screen.getByText(/discard changes\?/i)).toBeInTheDocument();
+  });
 });

@@ -13,6 +13,7 @@ import {
 import type { QuizInput, QuizRecord } from '../../domain/types.js';
 import { quizInputSchema } from '../../domain/validation.js';
 import { ApiError, apiFetch } from '../lib/api.js';
+import { clearImportDraft, peekImportDraft, type StoredImportDraft } from '../lib/quizCsv.js';
 import { Link, navigate } from '../lib/router.js';
 import { toast } from '../lib/toast.js';
 import { useDocumentTitle } from '../lib/useDocumentTitle.js';
@@ -71,6 +72,8 @@ export interface QuizEditorProps {
   onCancel: () => void;
   deletedConflict?: boolean;
   onSaveAsNew?: (input: QuizInput) => Promise<void | 'not_saved'>;
+  /** Set when the quiz came from a spreadsheet import: shown as unsaved, with problems highlighted. */
+  importInfo?: { fileName: string; notes: string[] };
 }
 
 export function QuizEditor({
@@ -80,6 +83,7 @@ export function QuizEditor({
   onCancel,
   deletedConflict = false,
   onSaveAsNew,
+  importInfo,
 }: QuizEditorProps) {
   const [title, setTitle] = useState(initialQuiz?.title ?? '');
   useDocumentTitle(isEdit ? `Edit: ${initialQuiz?.title ?? 'quiz'}` : 'New quiz');
@@ -88,7 +92,8 @@ export function QuizEditor({
   const [summaryError, setSummaryError] = useState<string | null>(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
-  const [dirty, setDirty] = useState(false);
+  // An imported draft isn't saved anywhere yet, so leaving must warn from the start.
+  const [dirty, setDirty] = useState(Boolean(importInfo));
   const [confirmDiscard, setConfirmDiscard] = useState(false);
 
   const fieldRefs = useRef<Record<string, HTMLElement | null>>({});
@@ -191,6 +196,12 @@ export function QuizEditor({
     }
   };
 
+  // Imported drafts: highlight anything that needs fixing right away instead of waiting for Save.
+  useEffect(() => {
+    if (importInfo) validateAndFocus(toPayload());
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- run once for the initial draft
+  }, []);
+
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
     void runSubmit(onSave);
@@ -226,8 +237,30 @@ export function QuizEditor({
     <main className="bg-paper text-ink px-3 py-6 sm:px-6 sm:py-10">
       <div className="mx-auto max-w-3xl">
         <div className="flex items-center justify-between mb-6">
-          <h1 className="text-3xl uppercase text-ink sm:text-4xl">{isEdit ? 'Edit quiz' : 'Create quiz'}</h1>
+          <h1 className="text-3xl uppercase text-ink sm:text-4xl">
+            {isEdit ? 'Edit quiz' : importInfo ? 'Review import' : 'Create quiz'}
+          </h1>
         </div>
+
+        {importInfo && (
+          <section
+            aria-label="Import summary"
+            className="mb-5 border-[3px] border-ink bg-sky p-4 shadow-brutal-sm motion-safe:animate-enter"
+          >
+            <p className="font-bold">
+              Imported {questions.length} {questions.length === 1 ? 'question' : 'questions'} from{' '}
+              <span className="break-all">{importInfo.fileName}</span>. Nothing is saved yet: check everything, then
+              click Save quiz.
+            </p>
+            {importInfo.notes.length > 0 && (
+              <ul className="mt-2 list-disc space-y-1 pl-5 text-sm font-semibold">
+                {importInfo.notes.map((note) => (
+                  <li key={note}>{note}</li>
+                ))}
+              </ul>
+            )}
+          </section>
+        )}
 
         {summaryError && (
           <div role="alert" className="mb-4 rounded-xl border-2 border-ink bg-blush px-4 py-3 text-sm text-danger">
@@ -602,6 +635,27 @@ export function QuizEditorPage({ quizId }: { quizId?: string }) {
   const [deletedConflict, setDeletedConflict] = useState(false);
   const [loadError, setLoadError] = useState(false);
   const [reloadNonce, setReloadNonce] = useState(0);
+  // A spreadsheet import hands its draft over via ?import; a stale draft without the flag is dropped.
+  const [importDraft] = useState<StoredImportDraft | null>(() => {
+    if (quizId) return null;
+    if (!new URLSearchParams(window.location.search).has('import')) {
+      clearImportDraft();
+      return null;
+    }
+    const draft = peekImportDraft();
+    if (!draft) return null;
+    // JSON turns NaN into null; restore it so the editor flags the unreadable time.
+    return {
+      ...draft,
+      quiz: {
+        ...draft.quiz,
+        questions: draft.quiz.questions.map((q) => ({
+          ...q,
+          timeLimitSec: typeof q.timeLimitSec === 'number' ? q.timeLimitSec : Number.NaN,
+        })),
+      },
+    };
+  });
 
   useEffect(() => {
     if (!quizId) {
@@ -715,7 +769,8 @@ export function QuizEditorPage({ quizId }: { quizId?: string }) {
         method: 'POST',
         body: JSON.stringify(input),
       });
-      toast('Quiz created');
+      clearImportDraft();
+      toast(importDraft ? 'Imported quiz saved' : 'Quiz created');
       navigate('/');
     }
   };
@@ -731,10 +786,14 @@ export function QuizEditorPage({ quizId }: { quizId?: string }) {
 
   return (
     <QuizEditor
-      initialQuiz={loadedQuiz ?? undefined}
+      initialQuiz={loadedQuiz ?? importDraft?.quiz ?? undefined}
       isEdit={Boolean(quizId)}
       onSave={handleSave}
-      onCancel={() => navigate('/')}
+      onCancel={() => {
+        clearImportDraft();
+        navigate('/');
+      }}
+      importInfo={importDraft ? { fileName: importDraft.fileName, notes: importDraft.notes } : undefined}
       deletedConflict={deletedConflict}
       onSaveAsNew={handleSaveAsNew}
     />
