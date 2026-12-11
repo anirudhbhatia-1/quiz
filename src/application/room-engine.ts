@@ -1,0 +1,834 @@
+import { randomBytes, randomUUID } from 'node:crypto';
+import type { Clock, RoomBroadcaster } from './ports.js';
+import { safeEqualToken } from './safe-equal.js';
+import {
+  ERROR_MESSAGES,
+  FINISHED_TTL_MS,
+  LATE_GRACE_MS,
+  LEADERBOARD_TOP_N,
+  LOBBY_IDLE_TTL_MS,
+  MAX_ACTIVE_ROOMS,
+  MAX_PLAYERS_PER_ROOM,
+  PODIUM_SIZE,
+  type EngineErrorCode,
+} from '../domain/constants.js';
+import { generateRoomCode } from '../domain/room-code.js';
+import { calculateQuestionScore, sortLeaderboard } from '../domain/scoring.js';
+import type {
+  AnswerAccepted,
+  HostFinishedPayload,
+  HostHydrationSnapshot,
+  HostQuestionPayload,
+  HostRevealPayload,
+  LeaderboardEntry,
+  LobbyPlayerView,
+  PlayerFinishedPayload,
+  PlayerHydrationSnapshot,
+  PlayerJoinAckData,
+  PlayerQuestionPayload,
+  PlayerRoundResultPayload,
+  PublicRoomInfo,
+  QuestionRecord,
+  QuizRecord,
+  Result,
+  RoomPhase,
+} from '../domain/types.js';
+import { displayNameSchema, normalizeName } from '../domain/validation.js';
+
+interface PlayerRecord {
+  playerId: string;
+  sessionToken: string;
+  displayName: string;
+  normalizedName: string;
+  socketId: string | null;
+  connected: boolean;
+  kicked: boolean;
+  score: number;
+  correctCount: number;
+  totalCorrectResponseMs: number;
+  lastRoundPoints: number;
+  firstEligibleQuestionIndex: number;
+  joinedAtEpochMs: number;
+}
+
+interface AnswerSubmission {
+  questionIndex: number;
+  playerId: string;
+  optionIndex: number;
+  elapsedMs: number;
+  isCorrect: boolean;
+  pointsAwarded: number;
+  receivedMonoMs: number;
+}
+
+interface FrozenReveal {
+  questionIndex: number;
+  optionCounts: number[];
+  unansweredCount: number;
+}
+
+interface LiveRoom {
+  roomCode: string;
+  hostToken: string;
+  hostSocketId: string | null;
+  quizSnapshot: QuizRecord;
+  phase: RoomPhase;
+  currentQuestionIndex: number;
+  questionOpenedMonoMs: number;
+  questionTimeLimitMs: number;
+  roundTimer: ReturnType<typeof setTimeout> | null;
+  players: Map<string, PlayerRecord>;
+  playerIdByToken: Map<string, string>;
+  submissions: Map<string, AnswerSubmission>;
+  lastReveal: FrozenReveal | null;
+  createdAtEpochMs: number;
+  lastActivityEpochMs: number;
+  finishedAtEpochMs: number | null;
+}
+
+interface SocketEntry {
+  roomCode: string;
+  role: 'host' | 'player';
+  playerId?: string;
+}
+
+export interface RoomDiagnosticState {
+  phase: RoomPhase;
+  currentQuestionIndex: number;
+  hasRoundTimer: boolean;
+  hostSocketId: string | null;
+  players: Array<{
+    playerId: string;
+    normalizedName: string;
+    socketId: string | null;
+    connected: boolean;
+    kicked: boolean;
+    score: number;
+  }>;
+  submissionKeys: string[];
+  submissions: Array<{
+    questionIndex: number;
+    playerId: string;
+    pointsAwarded: number;
+  }>;
+  socketEntriesForRoom: Array<{
+    socketId: string;
+    role: 'host' | 'player';
+    playerId?: string;
+  }>;
+}
+
+function fail<T>(code: EngineErrorCode, message?: string): Result<T> {
+  return {
+    ok: false,
+    error: {
+      code,
+      message: message ?? ERROR_MESSAGES[code],
+    },
+  };
+}
+
+function deepFreeze<T>(value: T): T {
+  if (value !== null && typeof value === 'object') {
+    Object.freeze(value);
+    for (const prop of Object.values(value as Record<string, unknown>)) {
+      deepFreeze(prop);
+    }
+  }
+  return value;
+}
+
+function submissionKey(questionIndex: number, playerId: string): string {
+  return `${questionIndex}:${playerId}`;
+}
+
+export class RoomEngine {
+  private readonly rooms = new Map<string, LiveRoom>();
+  private readonly socketIndex = new Map<string, SocketEntry>();
+  private readonly maxActiveRooms: number;
+
+  constructor(
+    private readonly broadcaster: RoomBroadcaster,
+    private readonly clock: Clock,
+    options?: { maxActiveRooms?: number },
+  ) {
+    this.maxActiveRooms = options?.maxActiveRooms ?? MAX_ACTIVE_ROOMS;
+  }
+
+  createRoom(quiz: QuizRecord): Result<{ roomCode: string; hostToken: string }> {
+    if (this.rooms.size >= this.maxActiveRooms) {
+      return fail('ROOM_LIMIT_REACHED');
+    }
+    const roomCode = generateRoomCode(new Set(this.rooms.keys()));
+    const hostToken = randomBytes(24).toString('hex');
+    const quizSnapshot = deepFreeze(structuredClone(quiz));
+    const now = this.clock.nowEpoch();
+
+    const room: LiveRoom = {
+      roomCode,
+      hostToken,
+      hostSocketId: null,
+      quizSnapshot,
+      phase: 'LOBBY',
+      currentQuestionIndex: -1,
+      questionOpenedMonoMs: 0,
+      questionTimeLimitMs: 0,
+      roundTimer: null,
+      players: new Map(),
+      playerIdByToken: new Map(),
+      submissions: new Map(),
+      lastReveal: null,
+      createdAtEpochMs: now,
+      lastActivityEpochMs: now,
+      finishedAtEpochMs: null,
+    };
+
+    this.rooms.set(roomCode, room);
+    return { ok: true, value: { roomCode, hostToken } };
+  }
+
+  getPublicRoomInfo(code: string): PublicRoomInfo {
+    const room = this.rooms.get(code.trim().toUpperCase());
+    if (!room) {
+      return { exists: false, maxPlayers: MAX_PLAYERS_PER_ROOM };
+    }
+    return {
+      exists: true,
+      phase: room.phase,
+      quizTitle: room.quizSnapshot.title,
+      playerCount: this.nonKickedPlayers(room).length,
+      maxPlayers: MAX_PLAYERS_PER_ROOM,
+    };
+  }
+
+  joinHost(params: { roomCode: string; hostToken: string; socketId: string }): Result<HostHydrationSnapshot> {
+    const roomRes = this.getRoom(params.roomCode);
+    if (!roomRes.ok) return roomRes;
+    const room = roomRes.value;
+
+    const authRes = this.authHost(room, params.hostToken);
+    if (!authRes.ok) return authRes;
+
+    const previousSocketId = room.hostSocketId;
+    if (previousSocketId && previousSocketId !== params.socketId) {
+      this.socketIndex.delete(previousSocketId);
+      this.broadcaster.toSessionReplaced(room.roomCode, previousSocketId, 'host');
+    }
+
+    room.hostSocketId = params.socketId;
+    this.socketIndex.set(params.socketId, { roomCode: room.roomCode, role: 'host' });
+    room.lastActivityEpochMs = this.clock.nowEpoch();
+    this.emitRoster(room);
+
+    return { ok: true, value: this.buildHostHydration(room) };
+  }
+
+  joinPlayer(params: {
+    roomCode: string;
+    displayName?: string;
+    sessionToken?: string;
+    socketId: string;
+  }): Result<PlayerJoinAckData> {
+    const roomRes = this.getRoom(params.roomCode);
+    if (!roomRes.ok) return roomRes;
+    const room = roomRes.value;
+
+    if (params.sessionToken !== undefined) {
+      const playerId = room.playerIdByToken.get(params.sessionToken);
+      if (!playerId) {
+        return fail('INVALID_SESSION');
+      }
+      const player = room.players.get(playerId);
+      if (!player || player.kicked) {
+        return fail('PLAYER_KICKED');
+      }
+
+      const previousSocketId = player.socketId;
+      if (previousSocketId && previousSocketId !== params.socketId) {
+        this.socketIndex.delete(previousSocketId);
+        this.broadcaster.toSessionReplaced(room.roomCode, previousSocketId, 'player');
+      }
+
+      player.socketId = params.socketId;
+      player.connected = true;
+      this.socketIndex.set(params.socketId, {
+        roomCode: room.roomCode,
+        role: 'player',
+        playerId: player.playerId,
+      });
+      room.lastActivityEpochMs = this.clock.nowEpoch();
+
+      this.emitRoster(room);
+      if (room.phase === 'QUESTION_ACTIVE') {
+        this.emitProgress(room);
+        this.maybeAutoClose(room);
+      }
+
+      return {
+        ok: true,
+        value: {
+          playerId: player.playerId,
+          sessionToken: player.sessionToken,
+          displayName: player.displayName,
+          hydration: this.buildPlayerHydration(room, player),
+        },
+      };
+    }
+
+    // Fresh join path
+    if (room.phase === 'FINISHED') {
+      return fail('GAME_ALREADY_FINISHED');
+    }
+
+    const parsedName = displayNameSchema.safeParse(params.displayName ?? '');
+    if (!parsedName.success) {
+      return fail('VALIDATION_ERROR', parsedName.error.issues[0]?.message);
+    }
+    const cleanName = parsedName.data;
+
+    const nonKicked = this.nonKickedPlayers(room);
+    if (nonKicked.length >= MAX_PLAYERS_PER_ROOM) {
+      return fail('ROOM_FULL');
+    }
+
+    const normalizedName = normalizeName(cleanName);
+    if (nonKicked.some((existing) => existing.normalizedName === normalizedName)) {
+      return fail('DUPLICATE_NAME');
+    }
+
+    const playerId = randomUUID();
+    const sessionToken = randomBytes(24).toString('hex');
+    const firstEligibleQuestionIndex =
+      room.phase === 'LOBBY'
+        ? 0
+        : room.phase === 'QUESTION_ACTIVE'
+          ? room.currentQuestionIndex
+          : room.currentQuestionIndex + 1;
+
+    const player: PlayerRecord = {
+      playerId,
+      sessionToken,
+      displayName: cleanName,
+      normalizedName,
+      socketId: params.socketId,
+      connected: true,
+      kicked: false,
+      score: 0,
+      correctCount: 0,
+      totalCorrectResponseMs: 0,
+      lastRoundPoints: 0,
+      firstEligibleQuestionIndex,
+      joinedAtEpochMs: this.clock.nowEpoch(),
+    };
+
+    room.players.set(playerId, player);
+    room.playerIdByToken.set(sessionToken, playerId);
+    this.socketIndex.set(params.socketId, {
+      roomCode: room.roomCode,
+      role: 'player',
+      playerId,
+    });
+    room.lastActivityEpochMs = this.clock.nowEpoch();
+
+    this.emitRoster(room);
+    if (room.phase === 'QUESTION_ACTIVE') {
+      this.emitProgress(room);
+    }
+
+    return {
+      ok: true,
+      value: {
+        playerId,
+        sessionToken,
+        displayName: player.displayName,
+        hydration: this.buildPlayerHydration(room, player),
+      },
+    };
+  }
+
+  kickPlayer(params: { roomCode: string; hostToken: string; playerId: string }): Result<{ kicked: true }> {
+    const roomRes = this.getRoom(params.roomCode);
+    if (!roomRes.ok) return roomRes;
+    const room = roomRes.value;
+
+    const authRes = this.authHost(room, params.hostToken);
+    if (!authRes.ok) return authRes;
+
+    if (room.phase === 'FINISHED') {
+      return fail('INVALID_PHASE');
+    }
+
+    const player = room.players.get(params.playerId);
+    if (!player) {
+      return fail('PLAYER_NOT_FOUND');
+    }
+    if (player.kicked) {
+      return { ok: true, value: { kicked: true } };
+    }
+
+    if (player.socketId) {
+      const targetSocketId = player.socketId;
+      this.socketIndex.delete(targetSocketId);
+      this.broadcaster.toPlayerKicked(room.roomCode, targetSocketId, {
+        reason: ERROR_MESSAGES.PLAYER_KICKED,
+      });
+    }
+
+    player.kicked = true;
+    player.connected = false;
+    player.socketId = null;
+    room.lastActivityEpochMs = this.clock.nowEpoch();
+
+    this.emitRoster(room);
+
+    if (room.phase === 'QUESTION_ACTIVE') {
+      this.emitProgress(room);
+      this.maybeAutoClose(room);
+    } else if (room.phase === 'QUESTION_REVEAL') {
+      const reveal = this.buildHostReveal(room);
+      if (reveal) {
+        this.broadcaster.toHostReveal(room.roomCode, reveal);
+      }
+    }
+
+    return { ok: true, value: { kicked: true } };
+  }
+
+  closeRoom(params: { roomCode: string; hostToken: string }): Result<{ closed: true }> {
+    const roomRes = this.getRoom(params.roomCode);
+    if (!roomRes.ok) return roomRes;
+    const room = roomRes.value;
+
+    const authRes = this.authHost(room, params.hostToken);
+    if (!authRes.ok) return authRes;
+
+    this.destroyRoom(room, 'Session closed by host.');
+    return { ok: true, value: { closed: true } };
+  }
+
+  handleDisconnect(socketId: string): void {
+    const entry = this.socketIndex.get(socketId);
+    if (!entry) return;
+    this.socketIndex.delete(socketId);
+
+    const room = this.rooms.get(entry.roomCode);
+    if (!room) return;
+
+    if (entry.role === 'host') {
+      if (room.hostSocketId === socketId) {
+        room.hostSocketId = null;
+        room.lastActivityEpochMs = this.clock.nowEpoch();
+        this.emitRoster(room);
+      }
+      return;
+    }
+
+    if (entry.playerId) {
+      const player = room.players.get(entry.playerId);
+      if (player && player.socketId === socketId) {
+        player.socketId = null;
+        player.connected = false;
+        room.lastActivityEpochMs = this.clock.nowEpoch();
+        this.emitRoster(room);
+        if (room.phase === 'QUESTION_ACTIVE') {
+          this.emitProgress(room);
+          this.maybeAutoClose(room);
+        }
+      }
+    }
+  }
+
+  cleanupExpiredRooms(): number {
+    const now = this.clock.nowEpoch();
+    const expired: LiveRoom[] = [];
+    for (const room of this.rooms.values()) {
+      const isExpired =
+        room.phase === 'FINISHED'
+          ? room.finishedAtEpochMs !== null && now - room.finishedAtEpochMs >= FINISHED_TTL_MS
+          : now - room.lastActivityEpochMs >= LOBBY_IDLE_TTL_MS;
+      if (isExpired) {
+        expired.push(room);
+      }
+    }
+    for (const room of expired) {
+      this.destroyRoom(room, 'This room expired.');
+    }
+    return expired.length;
+  }
+
+  disposeAll(): void {
+    for (const room of this.rooms.values()) {
+      if (room.roundTimer) {
+        this.clock.clearTimeout(room.roundTimer);
+        room.roundTimer = null;
+      }
+    }
+    this.rooms.clear();
+    this.socketIndex.clear();
+  }
+
+  _inspectRoomForTests(roomCode: string): RoomDiagnosticState | null {
+    const room = this.rooms.get(roomCode.trim().toUpperCase());
+    if (!room) return null;
+    const socketEntriesForRoom: RoomDiagnosticState['socketEntriesForRoom'] = [];
+    for (const [socketId, entry] of this.socketIndex.entries()) {
+      if (entry.roomCode === room.roomCode) {
+        socketEntriesForRoom.push({
+          socketId,
+          role: entry.role,
+          playerId: entry.playerId,
+        });
+      }
+    }
+    return {
+      phase: room.phase,
+      currentQuestionIndex: room.currentQuestionIndex,
+      hasRoundTimer: room.roundTimer !== null,
+      hostSocketId: room.hostSocketId,
+      players: Array.from(room.players.values()).map((p) => ({
+        playerId: p.playerId,
+        normalizedName: p.normalizedName,
+        socketId: p.socketId,
+        connected: p.connected,
+        kicked: p.kicked,
+        score: p.score,
+      })),
+      submissionKeys: Array.from(room.submissions.keys()),
+      submissions: Array.from(room.submissions.values()).map((s) => ({
+        questionIndex: s.questionIndex,
+        playerId: s.playerId,
+        pointsAwarded: s.pointsAwarded,
+      })),
+      socketEntriesForRoom,
+    };
+  }
+
+  // Gameplay methods implemented in Task 6; declared cleanly here so Task 5 hydration compiles
+  startGame(_params: { roomCode: string; hostToken: string }): Result<{ started: true }> {
+    return fail('INVALID_PHASE');
+  }
+
+  submitAnswer(_params: {
+    roomCode: string;
+    sessionToken: string;
+    questionIndex: number;
+    optionIndex: number;
+  }): Result<AnswerAccepted> {
+    return fail('INVALID_PHASE');
+  }
+
+  endQuestion(_params: { roomCode: string; hostToken: string }): Result<{ closed: true }> {
+    return fail('INVALID_PHASE');
+  }
+
+  nextQuestion(_params: {
+    roomCode: string;
+    hostToken: string;
+  }): Result<{ phase: 'QUESTION_ACTIVE' | 'FINISHED' }> {
+    return fail('INVALID_PHASE');
+  }
+
+  private getRoom(code: string): Result<LiveRoom> {
+    const room = this.rooms.get(code.trim().toUpperCase());
+    if (!room) {
+      return fail('ROOM_NOT_FOUND');
+    }
+    return { ok: true, value: room };
+  }
+
+  private authHost(room: LiveRoom, hostToken: string): Result<true> {
+    if (!safeEqualToken(room.hostToken, hostToken)) {
+      return fail('UNAUTHORIZED_HOST');
+    }
+    return { ok: true, value: true };
+  }
+
+  private nonKickedPlayers(room: LiveRoom): PlayerRecord[] {
+    const list: PlayerRecord[] = [];
+    for (const player of room.players.values()) {
+      if (!player.kicked) list.push(player);
+    }
+    return list;
+  }
+
+  private connectedNonKickedPlayers(room: LiveRoom): PlayerRecord[] {
+    return this.nonKickedPlayers(room).filter((player) => player.connected);
+  }
+
+  private answeredCountFor(room: LiveRoom, questionIndex: number): number {
+    let count = 0;
+    for (const player of this.nonKickedPlayers(room)) {
+      if (room.submissions.has(submissionKey(questionIndex, player.playerId))) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  private currentQuestion(room: LiveRoom): QuestionRecord | undefined {
+    return room.quizSnapshot.questions[room.currentQuestionIndex];
+  }
+
+  private remainingMs(room: LiveRoom): number {
+    return Math.max(
+      0,
+      room.questionTimeLimitMs - Math.round(this.clock.nowMono() - room.questionOpenedMonoMs),
+    );
+  }
+
+  private standings(room: LiveRoom): LeaderboardEntry[] {
+    const entries = this.nonKickedPlayers(room).map((player) => ({
+      playerId: player.playerId,
+      displayName: player.displayName,
+      score: player.score,
+      correctCount: player.correctCount,
+      totalCorrectResponseMs: player.totalCorrectResponseMs,
+      lastRoundPoints: player.lastRoundPoints,
+      rank: 0,
+      connected: player.connected,
+    }));
+    return sortLeaderboard(entries);
+  }
+
+  private rankOf(room: LiveRoom, ranked: readonly LeaderboardEntry[], playerId: string): number | null {
+    if (room.currentQuestionIndex === -1 && room.phase === 'LOBBY') {
+      return null;
+    }
+    if (room.currentQuestionIndex === 0 && room.phase === 'QUESTION_ACTIVE') {
+      return null;
+    }
+    const idx = ranked.findIndex((entry) => entry.playerId === playerId);
+    return idx >= 0 ? idx + 1 : null;
+  }
+
+  private emitRoster(room: LiveRoom): void {
+    const nonKicked = this.nonKickedPlayers(room);
+    const roster: LobbyPlayerView[] = nonKicked.map((player) => ({
+      playerId: player.playerId,
+      displayName: player.displayName,
+      connected: player.connected,
+    }));
+    const connectedCount = nonKicked.filter((player) => player.connected).length;
+
+    this.broadcaster.toHostLobby(room.roomCode, {
+      phase: room.phase,
+      quizTitle: room.quizSnapshot.title,
+      players: roster,
+      playerCount: nonKicked.length,
+      connectedCount,
+      maxPlayers: MAX_PLAYERS_PER_ROOM,
+    });
+
+    this.broadcaster.toPlayersStatus(room.roomCode, {
+      phase: room.phase,
+      quizTitle: room.quizSnapshot.title,
+      playerCount: nonKicked.length,
+      maxPlayers: MAX_PLAYERS_PER_ROOM,
+      hostConnected: room.hostSocketId !== null,
+    });
+  }
+
+  private emitProgress(room: LiveRoom): void {
+    if (room.phase !== 'QUESTION_ACTIVE') return;
+    const registeredPlayerCount = this.nonKickedPlayers(room).length;
+    const connectedPlayerCount = this.connectedNonKickedPlayers(room).length;
+    const answeredCount = this.answeredCountFor(room, room.currentQuestionIndex);
+    this.broadcaster.toHostProgress(room.roomCode, {
+      questionIndex: room.currentQuestionIndex,
+      answeredCount,
+      connectedPlayerCount,
+      registeredPlayerCount,
+    });
+  }
+
+  private maybeAutoClose(_room: LiveRoom): void {
+    // Implemented in Task 6
+  }
+
+  private destroyRoom(room: LiveRoom, reason: string): void {
+    if (room.roundTimer) {
+      this.clock.clearTimeout(room.roundTimer);
+      room.roundTimer = null;
+    }
+    this.broadcaster.toRoomClosed(room.roomCode, { reason });
+    for (const [socketId, entry] of this.socketIndex.entries()) {
+      if (entry.roomCode === room.roomCode) {
+        this.socketIndex.delete(socketId);
+      }
+    }
+    this.rooms.delete(room.roomCode);
+  }
+
+  private buildPlayerQuestion(room: LiveRoom): PlayerQuestionPayload | undefined {
+    const q = this.currentQuestion(room);
+    if (!q) return undefined;
+    return {
+      questionIndex: room.currentQuestionIndex,
+      totalQuestions: room.quizSnapshot.questions.length,
+      prompt: q.prompt,
+      options: [...q.options],
+      timeLimitMs: room.questionTimeLimitMs,
+      remainingMs: this.remainingMs(room),
+    };
+  }
+
+  private buildHostQuestion(room: LiveRoom): HostQuestionPayload | undefined {
+    const base = this.buildPlayerQuestion(room);
+    if (!base) return undefined;
+    return {
+      ...base,
+      answeredCount: this.answeredCountFor(room, room.currentQuestionIndex),
+      connectedPlayerCount: this.connectedNonKickedPlayers(room).length,
+      registeredPlayerCount: this.nonKickedPlayers(room).length,
+    };
+  }
+
+  private buildHostReveal(room: LiveRoom): HostRevealPayload | undefined {
+    const q = this.currentQuestion(room);
+    if (!q || !room.lastReveal) return undefined;
+    const ranked = this.standings(room);
+    return {
+      questionIndex: room.currentQuestionIndex,
+      totalQuestions: room.quizSnapshot.questions.length,
+      prompt: q.prompt,
+      options: [...q.options],
+      correctIndex: q.correctIndex,
+      optionCounts: [...room.lastReveal.optionCounts],
+      unansweredCount: room.lastReveal.unansweredCount,
+      leaderboardTop10: ranked.slice(0, LEADERBOARD_TOP_N),
+    };
+  }
+
+  private buildRoundResult(
+    room: LiveRoom,
+    player: PlayerRecord,
+    ranked: readonly LeaderboardEntry[],
+  ): PlayerRoundResultPayload {
+    const q = this.currentQuestion(room)!;
+    const sub = room.submissions.get(submissionKey(room.currentQuestionIndex, player.playerId));
+    const rankEntry = ranked.findIndex((e) => e.playerId === player.playerId);
+    return {
+      questionIndex: room.currentQuestionIndex,
+      totalQuestions: room.quizSnapshot.questions.length,
+      prompt: q.prompt,
+      options: [...q.options],
+      correctIndex: q.correctIndex,
+      selectedOptionIndex: sub?.optionIndex ?? null,
+      isCorrect: sub?.isCorrect ?? false,
+      pointsAwarded: sub?.pointsAwarded ?? 0,
+      elapsedMs: sub?.elapsedMs ?? null,
+      totalScore: player.score,
+      rank: rankEntry >= 0 ? rankEntry + 1 : ranked.length,
+      totalPlayers: ranked.length,
+      missedDueToLateJoin: room.currentQuestionIndex < player.firstEligibleQuestionIndex,
+    };
+  }
+
+  private buildHostFinished(room: LiveRoom, ranked: readonly LeaderboardEntry[]): HostFinishedPayload {
+    return {
+      quizId: room.quizSnapshot.id,
+      quizTitle: room.quizSnapshot.title,
+      podiumTop3: ranked.slice(0, PODIUM_SIZE),
+      standings: [...ranked],
+    };
+  }
+
+  private buildFinalResult(
+    room: LiveRoom,
+    player: PlayerRecord,
+    ranked: readonly LeaderboardEntry[],
+  ): PlayerFinishedPayload {
+    const idx = ranked.findIndex((entry) => entry.playerId === player.playerId);
+    return {
+      rank: idx >= 0 ? idx + 1 : ranked.length,
+      totalPlayers: ranked.length,
+      totalScore: player.score,
+      correctCount: player.correctCount,
+      totalQuestions: room.quizSnapshot.questions.length,
+      totalCorrectResponseMs: player.totalCorrectResponseMs,
+      podiumTop3: ranked.slice(0, PODIUM_SIZE),
+    };
+  }
+
+  private buildPlayerHydration(room: LiveRoom, player: PlayerRecord): PlayerHydrationSnapshot {
+    const ranked = this.standings(room);
+    const base: PlayerHydrationSnapshot = {
+      phase: room.phase,
+      quizTitle: room.quizSnapshot.title,
+      totalQuestions: room.quizSnapshot.questions.length,
+      playerCount: ranked.length,
+      maxPlayers: MAX_PLAYERS_PER_ROOM,
+      hostConnected: room.hostSocketId !== null,
+      totalScore: player.score,
+      currentRank: this.rankOf(room, ranked, player.playerId),
+    };
+
+    if (room.phase === 'QUESTION_ACTIVE') {
+      const sub = room.submissions.get(submissionKey(room.currentQuestionIndex, player.playerId));
+      return {
+        ...base,
+        activeQuestion: this.buildPlayerQuestion(room),
+        hasAnsweredCurrent: sub !== undefined,
+        selectedOptionIndex: sub?.optionIndex ?? null,
+      };
+    }
+
+    if (room.phase === 'QUESTION_REVEAL') {
+      return {
+        ...base,
+        lastRoundResult: this.buildRoundResult(room, player, ranked),
+      };
+    }
+
+    if (room.phase === 'FINISHED') {
+      return {
+        ...base,
+        finalResult: this.buildFinalResult(room, player, ranked),
+      };
+    }
+
+    return base;
+  }
+
+  private buildHostHydration(room: LiveRoom): HostHydrationSnapshot {
+    const nonKicked = this.nonKickedPlayers(room);
+    const base: HostHydrationSnapshot = {
+      roomCode: room.roomCode,
+      quizId: room.quizSnapshot.id,
+      quizTitle: room.quizSnapshot.title,
+      totalQuestions: room.quizSnapshot.questions.length,
+      phase: room.phase,
+      players: nonKicked.map((p) => ({
+        playerId: p.playerId,
+        displayName: p.displayName,
+        connected: p.connected,
+      })),
+      playerCount: nonKicked.length,
+      maxPlayers: MAX_PLAYERS_PER_ROOM,
+    };
+
+    if (room.phase === 'QUESTION_ACTIVE') {
+      return {
+        ...base,
+        activeQuestion: this.buildHostQuestion(room),
+      };
+    }
+
+    if (room.phase === 'QUESTION_REVEAL') {
+      return {
+        ...base,
+        reveal: this.buildHostReveal(room),
+      };
+    }
+
+    if (room.phase === 'FINISHED') {
+      const ranked = this.standings(room);
+      return {
+        ...base,
+        finished: this.buildHostFinished(room, ranked),
+      };
+    }
+
+    return base;
+  }
+}
