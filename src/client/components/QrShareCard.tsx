@@ -56,7 +56,7 @@ export function QrShareCard({ roomCode, publicBaseUrl }: QrShareCardProps) {
   };
 
   return (
-    <div className="rounded-2xl shadow-brutal border-2 border-ink bg-card p-6 flex flex-col items-center gap-4 text-center">
+    <div className="shadow-brutal border-[3px] border-ink bg-card p-5 sm:p-6 flex flex-col items-center gap-4 text-center">
       <div className="border-[3px] border-ink bg-white p-2">
         <QRCodeSVG
           value={joinUrl}

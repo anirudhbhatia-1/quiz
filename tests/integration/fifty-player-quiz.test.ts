@@ -37,7 +37,7 @@ describe('50-player concurrent Socket.IO integration', () => {
   });
 
   it('supports 50 concurrent racing joins, staggered speed scoring, reconnect, kick auto-close, and zero leaks', async () => {
-    server = createQuizServer({ dbPath: ':memory:' });
+    server = createQuizServer({ dbPath: ':memory:', closeWhenAllAnswered: true });
     await new Promise<void>((resolve) => server!.httpServer.listen(0, '127.0.0.1', resolve));
     const address = server.httpServer.address();
     if (!address || typeof address === 'string') throw new Error('bad server address');

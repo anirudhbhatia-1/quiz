@@ -5,7 +5,7 @@ export function NotFound() {
   useDocumentTitle('Page not found');
   return (
     <main className="min-h-screen bg-paper text-ink flex items-center justify-center p-6">
-      <div className="max-w-md w-full rounded-2xl shadow-brutal border-2 border-ink bg-card p-8 text-center space-y-4">
+      <div className="max-w-md w-full rounded-2xl shadow-brutal border-[3px] border-ink bg-card p-8 text-center space-y-4">
         <h1 className="text-2xl font-bold text-ink">Page not found</h1>
         <p className="text-sm text-muted">Check the URL, join a quiz with a room code, or open the host dashboard.</p>
         <div className="flex justify-center gap-3 pt-2">

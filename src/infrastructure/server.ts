@@ -25,6 +25,8 @@ export interface QuizServerOptions {
   trustProxy?: boolean | number | string;
   staticDir?: string;
   maxActiveRooms?: number;
+  /** Reveal as soon as every player has answered. Off by default: the answer shows when the timer ends. */
+  closeWhenAllAnswered?: boolean;
 }
 
 export interface QuizServerInstance {
@@ -80,6 +82,8 @@ export function createQuizServer(options?: QuizServerOptions): QuizServerInstanc
 
   roomEngine = new RoomEngine(createSocketBroadcaster(io), clock, {
     maxActiveRooms: options?.maxActiveRooms,
+    // Reveal only when the timer ends (or the host ends the round), never as soon as everyone answers.
+    closeWhenAllAnswered: options?.closeWhenAllAnswered ?? false,
     onQuestionClosed: (info) => console.log(JSON.stringify({ event: 'question_closed', ...info })),
   });
 

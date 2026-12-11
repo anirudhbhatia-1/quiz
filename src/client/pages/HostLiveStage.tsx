@@ -575,6 +575,14 @@ export function HostLiveStage({ roomCode }: { roomCode: string }) {
     </ul>
   );
 
+  const joinHost = (() => {
+    try {
+      return new URL(publicBaseUrl ?? window.location.origin).host;
+    } catch {
+      return window.location.host;
+    }
+  })();
+
   return (
     <main className="min-h-screen bg-paper text-ink px-3 py-4 sm:px-6 sm:py-6 lg:px-10">
       <div className="sr-only" aria-live="polite">
@@ -646,7 +654,7 @@ export function HostLiveStage({ roomCode }: { roomCode: string }) {
                 ?
               </button>
               {shortcutsOpen && (
-                <div className="absolute right-0 z-10 mt-2 w-60 rounded-lg border-2 border-ink bg-card p-3 text-xs text-muted shadow-brutal">
+                <div className="absolute right-0 z-10 mt-2 w-60 rounded-lg border-[3px] border-ink bg-card p-3 text-xs text-muted shadow-brutal">
                   <p><kbd className="font-mono font-bold text-ink">N</kbd> Start / end question / next</p>
                   <p className="mt-1"><kbd className="font-mono font-bold text-ink">P</kbd> Show or hide players</p>
                   <p className="mt-1"><kbd className="font-mono font-bold text-ink">F</kbd> Full screen</p>
@@ -701,7 +709,7 @@ export function HostLiveStage({ roomCode }: { roomCode: string }) {
         )}
 
         {drawerOpen && (state.view === 'active' || state.view === 'reveal') && (
-          <section aria-label="Players drawer" className="rounded-2xl shadow-brutal border-2 border-ink bg-card p-4 space-y-3">
+          <section aria-label="Players drawer" className="rounded-2xl shadow-brutal border-[3px] border-ink bg-card p-4 space-y-3">
             <h2 className="text-base uppercase text-ink">
               Roster ({state.playerCount} / {state.maxPlayers})
             </h2>
@@ -716,7 +724,7 @@ export function HostLiveStage({ roomCode }: { roomCode: string }) {
         {/* Keyed so each phase (and each new question) animates in; progress updates don't re-trigger it. */}
         <div key={phaseKey} className="motion-safe:animate-screen-in">
         {state.view === 'noToken' && (
-          <div className="rounded-2xl shadow-brutal border-2 border-ink bg-card p-8 text-center space-y-4">
+          <div className="rounded-2xl shadow-brutal border-[3px] border-ink bg-card p-8 text-center space-y-4">
             <h1 ref={headingRef} tabIndex={-1} className="text-xl font-bold text-ink outline-none">
               Host token not found for room {code}
             </h1>
@@ -730,7 +738,7 @@ export function HostLiveStage({ roomCode }: { roomCode: string }) {
         )}
 
         {state.view === 'connecting' && (
-          <div className="rounded-2xl shadow-brutal border-2 border-ink bg-card p-8 text-center">
+          <div className="rounded-2xl shadow-brutal border-[3px] border-ink bg-card p-8 text-center">
             <h1 ref={headingRef} tabIndex={-1} className="text-xl font-bold text-ink outline-none">
               Connecting to room {code}...
             </h1>
@@ -753,7 +761,7 @@ export function HostLiveStage({ roomCode }: { roomCode: string }) {
         )}
 
         {state.view === 'gone' && (
-          <div className="rounded-2xl shadow-brutal border-2 border-ink bg-card p-8 text-center space-y-4">
+          <div className="rounded-2xl shadow-brutal border-[3px] border-ink bg-card p-8 text-center space-y-4">
             <h1 ref={headingRef} tabIndex={-1} className="text-xl font-bold text-ink outline-none">
               {state.goneMessage || `Room ${code} no longer exists.`}
             </h1>
@@ -767,7 +775,7 @@ export function HostLiveStage({ roomCode }: { roomCode: string }) {
         )}
 
         {state.view === 'replaced' && (
-          <div className="rounded-2xl shadow-brutal border-2 border-ink bg-card p-8 text-center space-y-4">
+          <div className="rounded-2xl shadow-brutal border-[3px] border-ink bg-card p-8 text-center space-y-4">
             <h1 ref={headingRef} tabIndex={-1} className="text-xl font-bold text-ink outline-none">
               This room is now being hosted from another tab or window.
             </h1>
@@ -785,43 +793,58 @@ export function HostLiveStage({ roomCode }: { roomCode: string }) {
         )}
 
         {state.view === 'lobby' && (
-          <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)] gap-6 items-start">
-            <div className="space-y-4">
-              <div className="shadow-brutal border-[3px] border-ink bg-sun p-5 sm:p-6 text-center space-y-2">
-                <p className="font-display text-sm uppercase tracking-[0.2em] text-ink">Join at /join with code</p>
+          <div className="grid grid-cols-1 gap-5 sm:gap-6 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]">
+            <div className="space-y-5 sm:space-y-6">
+              {/* Container query: the code is sized to its card, not the window, so it never spills out. */}
+              <div className="@container space-y-3 border-[3px] border-ink bg-sun p-5 text-center shadow-brutal sm:p-6">
+                <p className="font-display text-xs uppercase tracking-[0.2em] text-ink sm:text-sm">
+                  Go to <span className="normal-case tracking-normal">{joinHost}/join</span> and enter
+                </p>
                 <h1
                   ref={headingRef}
                   tabIndex={-1}
-                  className="font-display text-[clamp(3rem,12vw,7.5rem)] leading-none tracking-[0.12em] text-ink outline-none"
+                  className="font-display text-[clamp(2rem,14.5cqi,7.5rem)] leading-none tracking-[0.12em] [margin-right:-0.12em] whitespace-nowrap text-ink outline-none"
                 >
                   {code}
                 </h1>
               </div>
               {publicBaseUrl === undefined ? (
-                <div className="h-72 rounded-2xl shadow-brutal border-2 border-ink bg-card motion-safe:animate-pulse" aria-hidden="true" />
+                <div className="h-72 border-[3px] border-ink bg-card shadow-brutal motion-safe:animate-pulse" aria-hidden="true" />
               ) : (
                 <QrShareCard roomCode={code} publicBaseUrl={publicBaseUrl} />
               )}
             </div>
 
-            <div className="rounded-2xl shadow-brutal border-2 border-ink bg-card p-6 space-y-5">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <h2 className="text-2xl uppercase text-ink tabular-nums">
-                  {state.playerCount} / {state.maxPlayers} players
-                </h2>
+            <div className="flex flex-col gap-5 border-[3px] border-ink bg-card p-5 shadow-brutal sm:p-6">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b-[3px] border-ink pb-4">
+                <div>
+                  <h2 className="font-display text-2xl uppercase text-ink tabular-nums">
+                    {state.playerCount} / {state.maxPlayers} players
+                  </h2>
+                  <p className="mt-1 text-sm text-muted">
+                    {state.playerCount < 1 ? 'Need at least 1 player to start.' : 'Start when everyone is in.'}
+                  </p>
+                </div>
                 <button
                   type="button"
                   disabled={state.playerCount < 1 || !socketConnected || pendingAction !== null}
                   onClick={() => void runHostCommand('host:start')}
-                  className="min-h-[52px] border-[3px] border-ink bg-sea hover:bg-mint disabled:opacity-50 px-7 py-2.5 font-display text-lg uppercase text-ink cursor-pointer shadow-brutal-sm"
+                  className="min-h-[52px] border-[3px] border-ink bg-sea px-7 py-2.5 font-display text-lg uppercase text-ink shadow-brutal-sm cursor-pointer hover:bg-mint disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   {pendingAction === 'start' ? 'Starting...' : 'Start quiz'}
                 </button>
               </div>
-              {state.playerCount < 1 && (
-                <p className="text-sm text-muted">Need at least 1 player to start.</p>
+              {state.players.length > 0 ? (
+                renderRosterChips()
+              ) : (
+                <div className="flex flex-1 flex-col items-center justify-center gap-3 border-[3px] border-dashed border-ink/40 px-4 py-10 text-center">
+                  <Users className="h-8 w-8 text-muted" aria-hidden="true" />
+                  <p className="font-display text-lg uppercase text-ink">Waiting for players</p>
+                  <p className="max-w-xs text-sm text-muted">
+                    Players scan the QR code or enter the code on their phone. Their names show up here.
+                  </p>
+                </div>
               )}
-              {state.players.length > 0 && renderRosterChips()}
             </div>
           </div>
         )}
@@ -923,7 +946,7 @@ export function HostLiveStage({ roomCode }: { roomCode: string }) {
 
             <p className="text-lg font-semibold text-ink break-words sm:text-xl">{state.reveal.prompt}</p>
 
-            <div className="rounded-2xl shadow-brutal border-2 border-ink bg-card p-5 space-y-3">
+            <div className="rounded-2xl shadow-brutal border-[3px] border-ink bg-card p-5 space-y-3">
               {(() => {
                 const denom =
                   state.reveal.optionCounts.reduce((sum, n) => sum + n, 0) + state.reveal.unansweredCount;

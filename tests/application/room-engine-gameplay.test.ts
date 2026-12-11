@@ -430,4 +430,32 @@ describe('RoomEngine gameplay and timing', () => {
       { questionIndex: 2, reason: 'timer', answeredCount: 0 },
     ]);
   });
+  it('waits for the timer before revealing when closeWhenAllAnswered is false', () => {
+    const clock = createFakeClock();
+    const broadcaster = createFakeBroadcaster();
+    const closed: string[] = [];
+    const engine = new RoomEngine(broadcaster, clock, {
+      closeWhenAllAnswered: false,
+      onQuestionClosed: ({ reason }) => closed.push(reason),
+    });
+    const created = engine.createRoom(makeSampleQuiz({ questionCount: 1, timeLimitSec: 10 }));
+    if (!created.ok) throw new Error('room failed');
+    const { roomCode, hostToken } = created.value;
+    const p1 = engine.joinPlayer({ roomCode, displayName: 'P1', socketId: 's1' });
+    if (!p1.ok) throw new Error('join failed');
+
+    engine.startGame({ roomCode, hostToken });
+    const ack = engine.submitAnswer({ roomCode, sessionToken: p1.value.sessionToken, questionIndex: 0, optionIndex: 0 });
+    expect(ack.ok).toBe(true);
+
+    // Everyone has answered, but nobody learns the result yet.
+    expect(broadcaster.eventsOf('toPlayerRoundResult')).toHaveLength(0);
+    expect(broadcaster.eventsOf('toHostReveal')).toHaveLength(0);
+    expect(closed).toEqual([]);
+
+    clock.advance(10_000 + LATE_GRACE_MS);
+    expect(closed).toEqual(['timer']);
+    expect(broadcaster.eventsOf('toPlayerRoundResult')).toHaveLength(1);
+    expect(broadcaster.eventsOf('toHostReveal')).toHaveLength(1);
+  });
 });

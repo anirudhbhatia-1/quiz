@@ -130,7 +130,7 @@ export function PasscodeGate({ children }: { children: ReactNode }) {
   };
 
   const gateForm = (
-    <div className="w-full max-w-md rounded-2xl bg-card border-2 border-ink p-6 shadow-brutal">
+    <div className="w-full max-w-md rounded-2xl bg-card border-[3px] border-ink p-6 shadow-brutal">
       <h1 id="passcode-dialog-title" className="text-xl font-bold text-ink mb-2">
         Host passcode required
       </h1>

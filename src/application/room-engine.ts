@@ -180,11 +180,20 @@ export class RoomEngine {
       maxActiveRooms?: number;
       /** Observability hook, called once per closed question (architecture §10.4). */
       onQuestionClosed?: (info: QuestionClosedInfo) => void;
+      /**
+       * End the round (and reveal the answer) as soon as every connected player has answered.
+       * When false, the round runs until its timer ends or the host ends it, so nobody sees
+       * the right answer before time is up.
+       */
+      closeWhenAllAnswered?: boolean;
     },
   ) {
     this.maxActiveRooms = options?.maxActiveRooms ?? MAX_ACTIVE_ROOMS;
     this.onQuestionClosed = options?.onQuestionClosed;
+    this.closeWhenAllAnswered = options?.closeWhenAllAnswered ?? true;
   }
+
+  private readonly closeWhenAllAnswered: boolean;
 
   private readonly onQuestionClosed: ((info: QuestionClosedInfo) => void) | undefined;
 
@@ -866,6 +875,7 @@ export class RoomEngine {
   }
 
   private maybeAutoClose(room: LiveRoom): void {
+    if (!this.closeWhenAllAnswered) return;
     if (room.phase !== 'QUESTION_ACTIVE') return;
     const connected = this.connectedNonKickedPlayers(room);
     if (

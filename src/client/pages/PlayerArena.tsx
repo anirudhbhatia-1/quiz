@@ -588,7 +588,7 @@ export function PlayerArena({ roomCode }: { roomCode: string }) {
       {/* Keyed so each phase (and each new question) animates in; locking an answer doesn't re-trigger it. */}
       <div key={phaseKey} className="mx-auto max-w-2xl motion-safe:animate-screen-in">
         {state.view === 'connecting' && (
-          <div className="rounded-2xl shadow-brutal border-2 border-ink bg-card p-8 text-center">
+          <div className="rounded-2xl shadow-brutal border-[3px] border-ink bg-card p-8 text-center">
             <h1 ref={headingRef} tabIndex={-1} className="text-xl font-bold text-ink outline-none">
               Connecting...
             </h1>
@@ -615,7 +615,7 @@ export function PlayerArena({ roomCode }: { roomCode: string }) {
         )}
 
         {state.view === 'lobby' && (
-          <div className="rounded-2xl shadow-brutal border-2 border-ink bg-card p-6 space-y-5 text-center">
+          <div className="rounded-2xl shadow-brutal border-[3px] border-ink bg-card p-6 space-y-5 text-center">
             <div className="flex items-center justify-between text-xs text-muted">
               <span className="border-2 border-ink bg-sun px-2 py-0.5 font-display tracking-[0.12em] text-ink">Room {code}</span>
               <span className="inline-flex items-center gap-2">
@@ -714,6 +714,9 @@ export function PlayerArena({ roomCode }: { roomCode: string }) {
               {state.view === 'locked' && (
                 <div className="border-[3px] border-ink bg-mint px-4 py-3 text-center font-display text-base uppercase text-ink">
                   Answer locked in
+                  <span className="mt-1 block font-sans text-xs normal-case">
+                    The right answer shows when the timer ends.
+                  </span>
                 </div>
               )}
               {state.view === 'timeUp' && (
@@ -796,7 +799,7 @@ export function PlayerArena({ roomCode }: { roomCode: string }) {
               )}
             </div>
 
-            <div className="rounded-2xl shadow-brutal border-2 border-ink bg-card p-5 space-y-3">
+            <div className="rounded-2xl shadow-brutal border-[3px] border-ink bg-card p-5 space-y-3">
               <p className="text-sm text-muted">{state.lastRoundResult.prompt}</p>
               <ul className="space-y-2">
                 {state.lastRoundResult.options.map((opt, idx) => {
@@ -839,7 +842,7 @@ export function PlayerArena({ roomCode }: { roomCode: string }) {
         {state.view === 'final' && state.finalResult && (
           <div className="space-y-6">
             {state.finalResult.rank <= 3 && <Confetti burstKey="final" />}
-            <div className="rounded-2xl shadow-brutal border-2 border-ink bg-card p-6 text-center space-y-2">
+            <div className="rounded-2xl shadow-brutal border-[3px] border-ink bg-card p-6 text-center space-y-2">
               <p className="text-xs uppercase tracking-wider text-ink font-bold">{state.quizTitle}</p>
               <h1 ref={headingRef} tabIndex={-1} className="text-4xl uppercase text-ink tabular-nums outline-none">
                 Rank {state.finalResult.rank} of {state.finalResult.totalPlayers}
@@ -875,7 +878,7 @@ export function PlayerArena({ roomCode }: { roomCode: string }) {
         )}
 
         {state.view === 'replaced' && (
-          <div className="rounded-2xl shadow-brutal border-2 border-ink bg-card p-8 text-center space-y-4">
+          <div className="rounded-2xl shadow-brutal border-[3px] border-ink bg-card p-8 text-center space-y-4">
             <h1 ref={headingRef} tabIndex={-1} className="text-xl font-bold text-ink outline-none">
               You opened this game in another tab.
             </h1>
@@ -893,7 +896,7 @@ export function PlayerArena({ roomCode }: { roomCode: string }) {
         )}
 
         {state.view === 'exit' && (
-          <div className="rounded-2xl shadow-brutal border-2 border-ink bg-card p-8 text-center space-y-4">
+          <div className="rounded-2xl shadow-brutal border-[3px] border-ink bg-card p-8 text-center space-y-4">
             <h1 ref={headingRef} tabIndex={-1} className="text-xl font-bold text-ink outline-none">
               {state.exitHeading}
             </h1>
