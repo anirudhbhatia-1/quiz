@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
-import type { QuizRepository } from '../application/ports.js';
+import { LOCAL_OWNER_ID, type QuizRepository } from '../application/ports.js';
 import type { QuestionRecord, QuizInput, QuizRecord, QuizSummary } from '../domain/types.js';
 
 interface QuizRow {
@@ -60,6 +60,7 @@ export class SqliteQuizRepository implements QuizRepository {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS quizzes (
         id TEXT PRIMARY KEY,
+        owner_id TEXT NOT NULL DEFAULT 'local',
         title TEXT NOT NULL,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
@@ -83,7 +84,15 @@ export class SqliteQuizRepository implements QuizRepository {
         value TEXT NOT NULL
       );
 
-      PRAGMA user_version = 1;
+    `);
+    // v1 databases predate accounts: their quizzes belong to the local (passcode-mode) owner.
+    const columns = this.db.prepare('PRAGMA table_info(quizzes)').all() as unknown as Array<{ name: string }>;
+    if (!columns.some((c) => c.name === 'owner_id')) {
+      this.db.exec(`ALTER TABLE quizzes ADD COLUMN owner_id TEXT NOT NULL DEFAULT '${LOCAL_OWNER_ID}'`);
+    }
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_quizzes_owner_updated ON quizzes(owner_id, updated_at DESC);
+      PRAGMA user_version = 2;
     `);
 
     this.stmtListSummaries = this.db.prepare(`
@@ -91,34 +100,35 @@ export class SqliteQuizRepository implements QuizRepository {
              COUNT(qs.id) AS question_count,
              COALESCE(SUM(qs.time_limit_sec), 0) AS total_time_sec
       FROM quizzes q LEFT JOIN questions qs ON qs.quiz_id = q.id
+      WHERE q.owner_id = ?
       GROUP BY q.id
       ORDER BY q.updated_at DESC, q.id ASC
     `);
     this.stmtFindQuiz = this.db.prepare(
-      'SELECT id, title, created_at, updated_at FROM quizzes WHERE id = ?',
+      'SELECT id, title, created_at, updated_at FROM quizzes WHERE id = ? AND owner_id = ?',
     );
     this.stmtFindQuestions = this.db.prepare(
       'SELECT id, quiz_id, position, prompt, options_json, correct_index, time_limit_sec FROM questions WHERE quiz_id = ? ORDER BY position',
     );
     this.stmtInsertQuiz = this.db.prepare(
-      'INSERT INTO quizzes (id, title, created_at, updated_at) VALUES (?, ?, ?, ?)',
+      'INSERT INTO quizzes (id, owner_id, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
     );
     this.stmtInsertQuestion = this.db.prepare(
       'INSERT INTO questions (id, quiz_id, position, prompt, options_json, correct_index, time_limit_sec) VALUES (?, ?, ?, ?, ?, ?, ?)',
     );
-    this.stmtQuizExists = this.db.prepare('SELECT 1 AS ok FROM quizzes WHERE id = ?');
+    this.stmtQuizExists = this.db.prepare('SELECT 1 AS ok FROM quizzes WHERE id = ? AND owner_id = ?');
     this.stmtUpdateQuiz = this.db.prepare('UPDATE quizzes SET title = ?, updated_at = ? WHERE id = ?');
     this.stmtDeleteQuestions = this.db.prepare('DELETE FROM questions WHERE quiz_id = ?');
-    this.stmtDeleteQuiz = this.db.prepare('DELETE FROM quizzes WHERE id = ?');
-    this.stmtCountQuizzes = this.db.prepare('SELECT COUNT(*) AS n FROM quizzes');
+    this.stmtDeleteQuiz = this.db.prepare('DELETE FROM quizzes WHERE id = ? AND owner_id = ?');
+    this.stmtCountQuizzes = this.db.prepare('SELECT COUNT(*) AS n FROM quizzes WHERE owner_id = ?');
     this.stmtGetMeta = this.db.prepare('SELECT value FROM app_meta WHERE key = ?');
     this.stmtSetMeta = this.db.prepare(
       'INSERT INTO app_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
     );
   }
 
-  listSummaries(): QuizSummary[] {
-    const rows = this.stmtListSummaries.all() as unknown as QuizSummaryRow[];
+  async listSummaries(ownerId: string): Promise<QuizSummary[]> {
+    const rows = this.stmtListSummaries.all(ownerId) as unknown as QuizSummaryRow[];
     return rows.map((row) => ({
       id: row.id,
       title: row.title,
@@ -129,8 +139,12 @@ export class SqliteQuizRepository implements QuizRepository {
     }));
   }
 
-  findById(id: string): QuizRecord | null {
-    const quizRow = this.stmtFindQuiz.get(id) as unknown as QuizRow | undefined;
+  async findById(id: string, ownerId: string): Promise<QuizRecord | null> {
+    return this.findOwned(id, ownerId);
+  }
+
+  private findOwned(id: string, ownerId: string): QuizRecord | null {
+    const quizRow = this.stmtFindQuiz.get(id, ownerId) as unknown as QuizRow | undefined;
     if (!quizRow) return null;
     const questionRows = this.stmtFindQuestions.all(id) as unknown as QuestionRow[];
     const questions: QuestionRecord[] = questionRows.map((row) => ({
@@ -150,20 +164,20 @@ export class SqliteQuizRepository implements QuizRepository {
     };
   }
 
-  create(input: QuizInput): QuizRecord {
+  async create(ownerId: string, input: QuizInput): Promise<QuizRecord> {
     const id = randomUUID();
     const now = Date.now();
     this.runInTransaction(() => {
-      this.stmtInsertQuiz.run(id, input.title, now, now);
+      this.stmtInsertQuiz.run(id, ownerId, input.title, now, now);
       this.insertQuestions(id, input.questions);
     });
-    return this.findById(id)!;
+    return this.findOwned(id, ownerId)!;
   }
 
-  update(id: string, input: QuizInput): QuizRecord | null {
+  async update(id: string, ownerId: string, input: QuizInput): Promise<QuizRecord | null> {
     let exists = false;
     this.runInTransaction(() => {
-      const row = this.stmtQuizExists.get(id) as { ok: number } | undefined;
+      const row = this.stmtQuizExists.get(id, ownerId) as { ok: number } | undefined;
       if (!row) {
         exists = false;
         return;
@@ -174,29 +188,29 @@ export class SqliteQuizRepository implements QuizRepository {
       this.stmtDeleteQuestions.run(id);
       this.insertQuestions(id, input.questions);
     });
-    return exists ? this.findById(id) : null;
+    return exists ? this.findOwned(id, ownerId) : null;
   }
 
-  delete(id: string): boolean {
-    const info = this.stmtDeleteQuiz.run(id);
+  async delete(id: string, ownerId: string): Promise<boolean> {
+    const info = this.stmtDeleteQuiz.run(id, ownerId);
     return Number(info.changes) > 0;
   }
 
-  count(): number {
-    const row = this.stmtCountQuizzes.get() as { n: number };
+  async count(ownerId: string): Promise<number> {
+    const row = this.stmtCountQuizzes.get(ownerId) as { n: number };
     return Number(row.n);
   }
 
-  getMeta(key: string): string | null {
+  async getMeta(key: string): Promise<string | null> {
     const row = this.stmtGetMeta.get(key) as { value: string } | undefined;
     return row ? row.value : null;
   }
 
-  setMeta(key: string, value: string): void {
+  async setMeta(key: string, value: string): Promise<void> {
     this.stmtSetMeta.run(key, value);
   }
 
-  close(): void {
+  async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
     this.db.close();

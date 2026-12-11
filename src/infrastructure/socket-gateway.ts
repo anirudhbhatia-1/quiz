@@ -105,15 +105,6 @@ export function createSocketBroadcaster(io: TypedServer): RoomBroadcaster {
     },
     toHostReveal(roomCode, payload) {
       io.to(hostChannel(roomCode)).emit('question:reveal', payload);
-      const answeredCount = payload.optionCounts.reduce((sum, n) => sum + n, 0);
-      console.log(
-        JSON.stringify({
-          event: 'question_closed',
-          roomCode,
-          questionIndex: payload.questionIndex,
-          answeredCount,
-        }),
-      );
     },
     toPlayerRoundResult(socketId, payload) {
       io.to(socketId).emit('player:round_result', payload);

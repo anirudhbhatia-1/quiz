@@ -1,0 +1,35 @@
+# Render Blueprint for LiveQuiz: https://render.com/docs/blueprint-spec
+# One always-on Node web service serves the web app, the REST API and the Socket.IO game
+# connection from the same address.
+services:
+  - type: web
+    name: livequiz
+    runtime: node
+    # Closest Render region to the Supabase database in ap-south-1 (Mumbai).
+    region: singapore
+    # Always-on plan. Free instances sleep when idle, which would drop live rooms mid-game.
+    plan: starter
+    # Live rooms (players, timers, scores) are held in this process's memory, so run exactly
+    # one instance. Do not enable autoscaling.
+    numInstances: 1
+    # Dev dependencies (Vite, TypeScript) are needed to build; Render installs them with this flag.
+    buildCommand: npm ci --include=dev && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_VERSION
+        value: "24"
+      # Render terminates TLS at its proxy; trust it so per-IP rate limits see real client IPs.
+      - key: TRUST_PROXY
+        value: "1"
+      # Secrets and per-deployment values: Render asks for these when the Blueprint is created.
+      - key: DATABASE_URL
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_PUBLISHABLE_KEY
+        sync: false
+      # The public https address (e.g. https://livequiz.onrender.com); used in join links and QR codes.
+      - key: PUBLIC_URL
+        sync: false

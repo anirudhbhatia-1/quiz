@@ -3,3 +3,6 @@ dist
 data
 .env
 *.sqlite*
+
+# Local tool settings (machine-specific paths)
+.claude/

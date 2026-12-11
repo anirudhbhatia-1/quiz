@@ -1,4 +1,4 @@
-import type { QuizRepository } from './ports.js';
+import { LOCAL_OWNER_ID, type QuizRepository } from './ports.js';
 import type { QuizInput, QuizRecord, QuizSummary, ValidationIssue } from '../domain/types.js';
 import { quizInputSchema } from '../domain/validation.js';
 
@@ -51,15 +51,15 @@ function formatIssues(issues: ReadonlyArray<{ path: Array<string | number>; mess
 export class QuizService {
   constructor(private readonly repo: QuizRepository) {}
 
-  listQuizzes(): QuizSummary[] {
-    return this.repo.listSummaries();
+  listQuizzes(ownerId: string): Promise<QuizSummary[]> {
+    return this.repo.listSummaries(ownerId);
   }
 
-  getQuiz(id: string): QuizRecord | null {
-    return this.repo.findById(id);
+  getQuiz(id: string, ownerId: string): Promise<QuizRecord | null> {
+    return this.repo.findById(id, ownerId);
   }
 
-  createQuiz(rawInput: unknown): QuizServiceResult<QuizRecord> {
+  async createQuiz(ownerId: string, rawInput: unknown): Promise<QuizServiceResult<QuizRecord>> {
     const parsed = quizInputSchema.safeParse(rawInput);
     if (!parsed.success) {
       return {
@@ -71,10 +71,10 @@ export class QuizService {
         },
       };
     }
-    return { ok: true, value: this.repo.create(parsed.data) };
+    return { ok: true, value: await this.repo.create(ownerId, parsed.data) };
   }
 
-  updateQuiz(id: string, rawInput: unknown): QuizServiceResult<QuizRecord> {
+  async updateQuiz(id: string, ownerId: string, rawInput: unknown): Promise<QuizServiceResult<QuizRecord>> {
     const parsed = quizInputSchema.safeParse(rawInput);
     if (!parsed.success) {
       return {
@@ -86,7 +86,7 @@ export class QuizService {
         },
       };
     }
-    const updated = this.repo.update(id, parsed.data);
+    const updated = await this.repo.update(id, ownerId, parsed.data);
     if (!updated) {
       return {
         ok: false,
@@ -96,8 +96,8 @@ export class QuizService {
     return { ok: true, value: updated };
   }
 
-  duplicateQuiz(id: string): QuizServiceResult<QuizRecord> {
-    const existing = this.repo.findById(id);
+  async duplicateQuiz(id: string, ownerId: string): Promise<QuizServiceResult<QuizRecord>> {
+    const existing = await this.repo.findById(id, ownerId);
     if (!existing) {
       return {
         ok: false,
@@ -109,7 +109,7 @@ export class QuizService {
         ? existing.title
         : existing.title.slice(0, 93).trimEnd();
     const copyTitle = `${base} (Copy)`;
-    const created = this.repo.create({
+    const created = await this.repo.create(ownerId, {
       title: copyTitle,
       questions: existing.questions.map((q) => ({
         prompt: q.prompt,
@@ -121,17 +121,22 @@ export class QuizService {
     return { ok: true, value: created };
   }
 
-  deleteQuiz(id: string): boolean {
-    return this.repo.delete(id);
+  deleteQuiz(id: string, ownerId: string): Promise<boolean> {
+    return this.repo.delete(id, ownerId);
   }
 
-  ensureStarterQuiz(): void {
-    if (this.repo.getMeta('starter_seeded') !== null) {
+  /**
+   * Gives each owner the sample quiz once: a new account starts with something to host, and
+   * deleting every quiz later never brings it back. Passcode mode keeps its original key.
+   */
+  async ensureStarterQuiz(ownerId: string = LOCAL_OWNER_ID): Promise<void> {
+    const key = ownerId === LOCAL_OWNER_ID ? 'starter_seeded' : `starter_seeded:${ownerId}`;
+    if ((await this.repo.getMeta(key)) !== null) {
       return;
     }
-    if (this.repo.count() === 0) {
-      this.repo.create(STARTER_QUIZ);
+    if ((await this.repo.count(ownerId)) === 0) {
+      await this.repo.create(ownerId, STARTER_QUIZ);
     }
-    this.repo.setMeta('starter_seeded', '1');
+    await this.repo.setMeta(key, '1');
   }
 }

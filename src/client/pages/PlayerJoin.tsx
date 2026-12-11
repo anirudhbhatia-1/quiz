@@ -11,6 +11,7 @@ import {
   type StoredPlayerSession,
 } from '../lib/session.js';
 import { emitWithTimeout, getSocket } from '../lib/socket.js';
+import { useDocumentTitle } from '../lib/useDocumentTitle.js';
 
 const VALID_CODE_CHAR_RE = new RegExp(`^[${ROOM_CODE_ALPHABET}]$`);
 const AMBIGUOUS_CHARS_RE = /[0O1IL]/i;
@@ -22,6 +23,7 @@ export function PlayerJoin({ initialCode = '' }: { initialCode?: string }) {
     .slice(0, ROOM_CODE_LENGTH)
     .join('');
 
+  useDocumentTitle('Join a quiz');
   const [roomCode, setRoomCode] = useState(sanitizedInit);
   const [ambiguousHint, setAmbiguousHint] = useState(false);
   const [displayName, setDisplayName] = useState('');
@@ -41,6 +43,8 @@ export function PlayerJoin({ initialCode = '' }: { initialCode?: string }) {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [errorTarget, setErrorTarget] = useState<'code' | 'name' | null>(null);
   const [joining, setJoining] = useState(false);
+  // Bumped after a failed join so the advisory room pre-check (count, phase) refreshes.
+  const [precheckNonce, setPrecheckNonce] = useState(0);
 
   const codeInputRef = useRef<HTMLInputElement | null>(null);
   const nameInputRef = useRef<HTMLInputElement | null>(null);
@@ -77,7 +81,7 @@ export function PlayerJoin({ initialCode = '' }: { initialCode?: string }) {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [roomCode]);
+  }, [roomCode, precheckNonce]);
 
   const precheckError = (() => {
     if (!roomInfo || roomCode.length !== ROOM_CODE_LENGTH) return null;
@@ -94,6 +98,8 @@ export function PlayerJoin({ initialCode = '' }: { initialCode?: string }) {
     setErrorMsg(null);
     setErrorTarget(null);
     setAmbiguousHint(AMBIGUOUS_CHARS_RE.test(raw));
+    // Drop the previous room's title/error until the new code's pre-check returns.
+    setRoomInfo(null);
     const cleaned = Array.from(raw.toUpperCase())
       .filter((ch) => VALID_CODE_CHAR_RE.test(ch))
       .slice(0, ROOM_CODE_LENGTH)
@@ -136,7 +142,14 @@ export function PlayerJoin({ initialCode = '' }: { initialCode?: string }) {
       });
 
       if (!ack.ok) {
-        const msg = getErrorMessage(ack.error.code, ack.error.message);
+        setPrecheckNonce((n) => n + 1);
+        // Join-screen wording from features §3.1; everything else uses the shared map.
+        const msg =
+          ack.error.code === 'RATE_LIMITED'
+            ? 'Too many attempts. Wait a moment.'
+            : ack.error.code === 'VALIDATION_ERROR'
+              ? 'Enter a display name between 1 and 24 characters.'
+              : getErrorMessage(ack.error.code, ack.error.message);
         setErrorMsg(msg);
         if (ack.error.code === 'DUPLICATE_NAME' || ack.error.code === 'VALIDATION_ERROR') {
           setErrorTarget('name');
@@ -164,24 +177,24 @@ export function PlayerJoin({ initialCode = '' }: { initialCode?: string }) {
   };
 
   return (
-    <main className="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-4">
-      <div className="w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-xl space-y-5">
+    <main className="min-h-[100dvh] bg-paper text-ink flex items-start justify-center px-3 py-6 sm:items-center sm:p-6">
+      <div className="w-full max-w-md border-[3px] border-ink bg-card p-5 shadow-brutal space-y-5 sm:p-6">
         <div className="flex items-center justify-between">
-          <h1 className="text-2xl font-bold text-white">Join quiz</h1>
-          <Link href="/" className="text-xs text-slate-400 hover:text-slate-200 underline">
+          <h1 className="text-3xl uppercase leading-none text-ink">Join quiz</h1>
+          <Link href="/" className="text-xs text-muted hover:text-ink underline">
             Host dashboard
           </Link>
         </div>
 
         {bannerNotice && (
-          <div role="status" className="rounded-xl border border-amber-700 bg-amber-950/60 px-4 py-2.5 text-sm text-amber-200">
+          <div role="status" className="rounded-xl border-2 border-ink bg-sun-soft px-4 py-2.5 text-sm text-ink">
             {bannerNotice}
           </div>
         )}
 
         {existingSession && (
-          <div className="rounded-xl border border-indigo-700 bg-indigo-950/50 p-4 space-y-3">
-            <p className="text-sm text-indigo-100">
+          <div className="rounded-xl border-2 border-ink bg-sky p-4 space-y-3">
+            <p className="text-sm text-ink">
               You&apos;re already in room <span className="font-mono font-bold">{existingSession.roomCode}</span> as{' '}
               <span className="font-semibold">{existingSession.displayName}</span>.
             </p>
@@ -189,7 +202,7 @@ export function PlayerJoin({ initialCode = '' }: { initialCode?: string }) {
               <button
                 type="button"
                 onClick={() => navigate(`/play/${existingSession.roomCode}`)}
-                className="min-h-[44px] rounded-lg bg-indigo-600 hover:bg-indigo-500 px-4 py-2 text-sm font-semibold text-white cursor-pointer"
+                className="min-h-[44px] rounded-lg bg-sun hover:bg-sun-soft px-4 py-2 text-sm font-semibold text-ink cursor-pointer border-2 border-ink shadow-brutal-sm font-bold"
               >
                 Continue
               </button>
@@ -200,7 +213,7 @@ export function PlayerJoin({ initialCode = '' }: { initialCode?: string }) {
                   setExistingSession(null);
                   nameInputRef.current?.focus();
                 }}
-                className="min-h-[44px] rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 px-4 py-2 text-sm text-slate-200 cursor-pointer"
+                className="min-h-[44px] rounded-lg border-2 border-ink bg-card hover:bg-sun px-4 py-2 text-sm text-ink cursor-pointer"
               >
                 Join as someone else
               </button>
@@ -210,7 +223,7 @@ export function PlayerJoin({ initialCode = '' }: { initialCode?: string }) {
 
         <form onSubmit={(e) => void handleSubmit(e)} noValidate className="space-y-4">
           <div>
-            <label htmlFor="join-room-code" className="block text-sm font-medium text-slate-200 mb-1">
+            <label htmlFor="join-room-code" className="block text-sm font-medium text-ink mb-1">
               Room code
             </label>
             <input
@@ -221,30 +234,29 @@ export function PlayerJoin({ initialCode = '' }: { initialCode?: string }) {
               autoComplete="off"
               spellCheck={false}
               inputMode="text"
-              maxLength={ROOM_CODE_LENGTH}
               value={roomCode}
               onChange={(e) => handleCodeChange(e.target.value)}
               placeholder="K7M9PQ"
               aria-invalid={errorTarget === 'code' || Boolean(precheckError)}
-              aria-describedby={errorTarget === 'code' ? 'join-error-live' : undefined}
-              className="w-full min-h-[48px] rounded-xl border border-slate-700 bg-slate-800 px-4 py-2 text-xl font-mono tracking-widest uppercase text-white focus:outline-none focus:ring-2 focus:ring-indigo-400"
+              aria-describedby={errorTarget === 'code' || precheckError ? 'join-error-live' : undefined}
+              className="w-full min-h-[56px] border-[3px] border-ink bg-white px-4 py-2 text-2xl font-mono tracking-[0.3em] uppercase text-ink focus:outline-none focus:bg-sun-soft focus:shadow-brutal-sm"
             />
             {ambiguousHint && (
-              <p className="mt-1 text-xs text-amber-300">Codes never use 0, O, 1, I or L</p>
+              <p className="mt-1 text-xs text-warn">Codes never use 0, O, 1, I or L</p>
             )}
           </div>
 
           {roomInfo?.exists && !precheckError && (
-            <div className="rounded-xl border border-slate-800 bg-slate-800/60 px-4 py-2.5 text-sm flex items-center justify-between gap-2">
-              <span className="font-medium text-white truncate">{roomInfo.quizTitle}</span>
-              <span className="text-slate-300 tabular-nums shrink-0">
+            <div className="border-2 border-ink bg-mint px-4 py-2.5 text-sm flex items-center justify-between gap-2">
+              <span className="font-medium text-ink truncate">{roomInfo.quizTitle}</span>
+              <span className="text-muted tabular-nums shrink-0">
                 {roomInfo.playerCount ?? 0} / {roomInfo.maxPlayers} joined
               </span>
             </div>
           )}
 
           <div>
-            <label htmlFor="join-display-name" className="block text-sm font-medium text-slate-200 mb-1">
+            <label htmlFor="join-display-name" className="block text-sm font-medium text-ink mb-1">
               Display name
             </label>
             <input
@@ -263,18 +275,18 @@ export function PlayerJoin({ initialCode = '' }: { initialCode?: string }) {
               placeholder="Your name"
               aria-invalid={errorTarget === 'name'}
               aria-describedby={errorTarget === 'name' ? 'join-error-live' : undefined}
-              className="w-full min-h-[48px] rounded-xl border border-slate-700 bg-slate-800 px-4 py-2 text-base text-white focus:outline-none focus:ring-2 focus:ring-indigo-400"
+              className="w-full min-h-[52px] border-[3px] border-ink bg-white px-4 py-2 text-lg font-semibold text-ink focus:outline-none focus:bg-sun-soft focus:shadow-brutal-sm"
             />
           </div>
 
-          <div id="join-error-live" aria-live="assertive" className="min-h-[1.25rem] text-sm text-rose-400">
+          <div id="join-error-live" aria-live="assertive" className="min-h-[1.25rem] text-sm text-danger">
             {errorMsg ?? precheckError}
           </div>
 
           <button
             type="submit"
             disabled={joining || Boolean(precheckError)}
-            className="w-full min-h-[48px] rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 px-5 py-3 text-base font-bold text-white cursor-pointer"
+            className="w-full min-h-[56px] bg-sun hover:bg-sun-soft disabled:opacity-50 px-5 py-3 font-display text-xl uppercase text-ink cursor-pointer border-[3px] border-ink shadow-brutal-sm"
           >
             {joining ? 'Joining...' : 'Join'}
           </button>

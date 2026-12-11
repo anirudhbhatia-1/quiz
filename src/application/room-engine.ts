@@ -16,6 +16,7 @@ import { generateRoomCode } from '../domain/room-code.js';
 import { calculateQuestionScore, sortLeaderboard } from '../domain/scoring.js';
 import type {
   AnswerAccepted,
+  FastestAnswer,
   HostFinishedPayload,
   HostHydrationSnapshot,
   HostQuestionPayload,
@@ -29,6 +30,7 @@ import type {
   PlayerRoundResultPayload,
   PublicRoomInfo,
   QuestionRecord,
+  QuizAwards,
   QuizRecord,
   Result,
   RoomPhase,
@@ -49,6 +51,20 @@ interface PlayerRecord {
   lastRoundPoints: number;
   firstEligibleQuestionIndex: number;
   joinedAtEpochMs: number;
+  /** Engagement stats, committed at each close (presentation only; never affect score). */
+  currentStreak: number;
+  bestStreak: number;
+  fastestCorrectMs: number | null;
+  rankAfterLastReveal: number | null;
+  lastRankChange: number | null;
+}
+
+/** Per-question summary kept for the end-of-game awards. */
+interface QuestionStat {
+  questionIndex: number;
+  eligibleCount: number;
+  correctCount: number;
+  fastest: { playerId: string; elapsedMs: number } | null;
 }
 
 interface AnswerSubmission {
@@ -81,6 +97,7 @@ interface LiveRoom {
   playerIdByToken: Map<string, string>;
   submissions: Map<string, AnswerSubmission>;
   lastReveal: FrozenReveal | null;
+  questionStats: QuestionStat[];
   createdAtEpochMs: number;
   lastActivityEpochMs: number;
   finishedAtEpochMs: number | null;
@@ -142,6 +159,15 @@ function submissionKey(questionIndex: number, playerId: string): string {
   return `${questionIndex}:${playerId}`;
 }
 
+export type QuestionCloseReason = 'timer' | 'all_answered' | 'host';
+
+export interface QuestionClosedInfo {
+  roomCode: string;
+  questionIndex: number;
+  reason: QuestionCloseReason;
+  answeredCount: number;
+}
+
 export class RoomEngine {
   private readonly rooms = new Map<string, LiveRoom>();
   private readonly socketIndex = new Map<string, SocketEntry>();
@@ -150,10 +176,17 @@ export class RoomEngine {
   constructor(
     private readonly broadcaster: RoomBroadcaster,
     private readonly clock: Clock,
-    options?: { maxActiveRooms?: number },
+    options?: {
+      maxActiveRooms?: number;
+      /** Observability hook, called once per closed question (architecture §10.4). */
+      onQuestionClosed?: (info: QuestionClosedInfo) => void;
+    },
   ) {
     this.maxActiveRooms = options?.maxActiveRooms ?? MAX_ACTIVE_ROOMS;
+    this.onQuestionClosed = options?.onQuestionClosed;
   }
+
+  private readonly onQuestionClosed: ((info: QuestionClosedInfo) => void) | undefined;
 
   createRoom(quiz: QuizRecord): Result<{ roomCode: string; hostToken: string }> {
     if (this.rooms.size >= this.maxActiveRooms) {
@@ -178,6 +211,7 @@ export class RoomEngine {
       playerIdByToken: new Map(),
       submissions: new Map(),
       lastReveal: null,
+      questionStats: [],
       createdAtEpochMs: now,
       lastActivityEpochMs: now,
       finishedAtEpochMs: null,
@@ -325,6 +359,11 @@ export class RoomEngine {
       lastRoundPoints: 0,
       firstEligibleQuestionIndex,
       joinedAtEpochMs: this.clock.nowEpoch(),
+      currentStreak: 0,
+      bestStreak: 0,
+      fastestCorrectMs: null,
+      rankAfterLastReveal: null,
+      lastRankChange: null,
     };
 
     room.players.set(playerId, player);
@@ -369,6 +408,8 @@ export class RoomEngine {
       return fail('PLAYER_NOT_FOUND');
     }
     if (player.kicked) {
+      // Idempotent repeat: no state change, but a host click still proves the host is active.
+      room.lastActivityEpochMs = this.clock.nowEpoch();
       return { ok: true, value: { kicked: true } };
     }
 
@@ -559,7 +600,14 @@ export class RoomEngine {
     }
 
     const q = this.currentQuestion(room);
-    if (!q || params.optionIndex < 0 || params.optionIndex >= q.options.length) {
+    // Integer check too: the gateway's Zod schema already enforces it, but the engine is the
+    // last line of defence (NaN or 1.5 would be stored yet vanish from the reveal histogram).
+    if (
+      !q ||
+      !Number.isInteger(params.optionIndex) ||
+      params.optionIndex < 0 ||
+      params.optionIndex >= q.options.length
+    ) {
       return fail('VALIDATION_ERROR', 'Invalid option index for this question.');
     }
 
@@ -735,6 +783,8 @@ export class RoomEngine {
       lastRoundPoints: player.lastRoundPoints,
       rank: 0,
       connected: player.connected,
+      streak: player.currentStreak,
+      rankChange: player.lastRankChange,
     }));
     return sortLeaderboard(entries);
   }
@@ -828,7 +878,7 @@ export class RoomEngine {
     }
   }
 
-  private closeActiveQuestion(room: LiveRoom, _reason: 'timer' | 'all_answered' | 'host'): void {
+  private closeActiveQuestion(room: LiveRoom, reason: QuestionCloseReason): void {
     if (room.phase !== 'QUESTION_ACTIVE') return;
 
     if (room.roundTimer) {
@@ -841,21 +891,60 @@ export class RoomEngine {
     const optionCounts = Array.from({ length: q.options.length }, () => 0);
     const nonKicked = this.nonKickedPlayers(room);
     let answeredCount = 0;
+    const stat: QuestionStat = {
+      questionIndex: room.currentQuestionIndex,
+      eligibleCount: 0,
+      correctCount: 0,
+      fastest: null,
+    };
 
     for (const player of nonKicked) {
       const sub = room.submissions.get(submissionKey(room.currentQuestionIndex, player.playerId));
       const points = sub?.pointsAwarded ?? 0;
       player.score += points;
       player.lastRoundPoints = points;
+      const eligible = room.currentQuestionIndex >= player.firstEligibleQuestionIndex;
+      if (eligible) stat.eligibleCount += 1;
       if (sub) {
         answeredCount += 1;
         optionCounts[sub.optionIndex] = (optionCounts[sub.optionIndex] ?? 0) + 1;
         if (sub.isCorrect) {
           player.correctCount += 1;
           player.totalCorrectResponseMs += sub.elapsedMs;
+          stat.correctCount += 1;
+          if (!stat.fastest || sub.elapsedMs < stat.fastest.elapsedMs) {
+            stat.fastest = { playerId: player.playerId, elapsedMs: sub.elapsedMs };
+          }
+          if (player.fastestCorrectMs === null || sub.elapsedMs < player.fastestCorrectMs) {
+            player.fastestCorrectMs = sub.elapsedMs;
+          }
         }
       }
+      // A late joiner's missed questions don't break or extend a streak.
+      if (sub?.isCorrect) {
+        player.currentStreak += 1;
+        player.bestStreak = Math.max(player.bestStreak, player.currentStreak);
+      } else if (eligible) {
+        player.currentStreak = 0;
+      }
     }
+    room.questionStats.push(stat);
+
+    // Rank movement since the previous reveal (presentation only).
+    sortLeaderboard(
+      nonKicked.map((player) => ({
+        playerId: player.playerId,
+        displayName: player.displayName,
+        score: player.score,
+        correctCount: player.correctCount,
+        totalCorrectResponseMs: player.totalCorrectResponseMs,
+      })),
+    ).forEach((entry) => {
+      const player = room.players.get(entry.playerId)!;
+      player.lastRankChange =
+        player.rankAfterLastReveal === null ? null : player.rankAfterLastReveal - entry.rank;
+      player.rankAfterLastReveal = entry.rank;
+    });
 
     room.lastReveal = {
       questionIndex: room.currentQuestionIndex,
@@ -877,6 +966,13 @@ export class RoomEngine {
         );
       }
     }
+
+    this.onQuestionClosed?.({
+      roomCode: room.roomCode,
+      questionIndex: room.currentQuestionIndex,
+      reason,
+      answeredCount,
+    });
   }
 
   private destroyRoom(room: LiveRoom, reason: string): void {
@@ -930,6 +1026,8 @@ export class RoomEngine {
       optionCounts: [...room.lastReveal.optionCounts],
       unansweredCount: room.lastReveal.unansweredCount,
       leaderboardTop10: ranked.slice(0, LEADERBOARD_TOP_N),
+      correctCount: room.lastReveal.optionCounts[q.correctIndex] ?? 0,
+      fastestCorrect: this.fastestForQuestion(room, room.currentQuestionIndex),
     };
   }
 
@@ -955,6 +1053,8 @@ export class RoomEngine {
       rank: rankEntry >= 0 ? rankEntry + 1 : ranked.length,
       totalPlayers: ranked.length,
       missedDueToLateJoin: room.currentQuestionIndex < player.firstEligibleQuestionIndex,
+      streak: player.currentStreak,
+      rankChange: player.lastRankChange,
     };
   }
 
@@ -964,6 +1064,7 @@ export class RoomEngine {
       quizTitle: room.quizSnapshot.title,
       podiumTop3: ranked.slice(0, PODIUM_SIZE),
       standings: [...ranked],
+      awards: this.buildAwards(room),
     };
   }
 
@@ -981,7 +1082,53 @@ export class RoomEngine {
       totalQuestions: room.quizSnapshot.questions.length,
       totalCorrectResponseMs: player.totalCorrectResponseMs,
       podiumTop3: ranked.slice(0, PODIUM_SIZE),
+      bestStreak: player.bestStreak,
+      fastestCorrectMs: player.fastestCorrectMs,
     };
+  }
+
+  /** Fastest correct answer of a question among players who are still in the room. */
+  private fastestForQuestion(room: LiveRoom, questionIndex: number): FastestAnswer | null {
+    let best: FastestAnswer | null = null;
+    for (const sub of room.submissions.values()) {
+      if (sub.questionIndex !== questionIndex || !sub.isCorrect) continue;
+      const player = room.players.get(sub.playerId);
+      if (!player || player.kicked) continue;
+      if (!best || sub.elapsedMs < best.elapsedMs) {
+        best = { displayName: player.displayName, elapsedMs: sub.elapsedMs };
+      }
+    }
+    return best;
+  }
+
+  private buildAwards(room: LiveRoom): QuizAwards {
+    let fastestAnswer: QuizAwards['fastestAnswer'] = null;
+    for (const stat of room.questionStats) {
+      const fastest = this.fastestForQuestion(room, stat.questionIndex);
+      if (fastest && (!fastestAnswer || fastest.elapsedMs < fastestAnswer.elapsedMs)) {
+        fastestAnswer = { ...fastest, questionIndex: stat.questionIndex };
+      }
+    }
+
+    let longestStreak: QuizAwards['longestStreak'] = null;
+    for (const player of this.nonKickedPlayers(room)) {
+      // A streak of 1 isn't worth an award; ties go to the earlier joiner (stable map order).
+      if (player.bestStreak >= 2 && (!longestStreak || player.bestStreak > longestStreak.streak)) {
+        longestStreak = { displayName: player.displayName, streak: player.bestStreak };
+      }
+    }
+
+    let toughestQuestion: QuizAwards['toughestQuestion'] = null;
+    for (const stat of room.questionStats) {
+      if (stat.eligibleCount === 0) continue;
+      const correctPct = Math.round((stat.correctCount / stat.eligibleCount) * 100);
+      if (!toughestQuestion || correctPct < toughestQuestion.correctPct) {
+        const q = room.quizSnapshot.questions[stat.questionIndex];
+        toughestQuestion = { questionIndex: stat.questionIndex, prompt: q?.prompt ?? '', correctPct };
+      }
+    }
+
+    return { fastestAnswer, longestStreak, toughestQuestion };
   }
 
   private buildPlayerHydration(room: LiveRoom, player: PlayerRecord): PlayerHydrationSnapshot {

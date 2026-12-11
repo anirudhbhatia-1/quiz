@@ -1,4 +1,5 @@
 import { createElement, useEffect, useState, type AnchorHTMLAttributes, type MouseEvent } from 'react';
+import { flushSync } from 'react-dom';
 
 const NAVIGATE_EVENT = 'livequiz:navigate';
 
@@ -9,15 +10,35 @@ export type MatchedRoute =
   | { name: 'host_live'; code: string }
   | { name: 'player_join'; code: string }
   | { name: 'player_arena'; code: string }
+  | { name: 'login' }
+  | { name: 'signup' }
+  | { name: 'reset_password' }
   | { name: 'not_found' };
 
+type ViewTransitionDocument = Document & { startViewTransition?: (update: () => void) => unknown };
+
+function prefersReducedMotion(): boolean {
+  return typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+
 export function navigate(path: string, options?: { replace?: boolean }): void {
-  if (options?.replace) {
-    window.history.replaceState(null, '', path);
+  const commit = () => {
+    if (options?.replace) {
+      window.history.replaceState(null, '', path);
+    } else {
+      window.history.pushState(null, '', path);
+    }
+    window.dispatchEvent(new CustomEvent(NAVIGATE_EVENT));
+    window.scrollTo({ top: 0, left: 0, behavior: 'instant' as ScrollBehavior });
+  };
+
+  // Animated page change where the browser supports View Transitions; instant otherwise.
+  const doc = document as ViewTransitionDocument;
+  if (typeof doc.startViewTransition === 'function' && !prefersReducedMotion()) {
+    doc.startViewTransition(() => flushSync(commit));
   } else {
-    window.history.pushState(null, '', path);
+    commit();
   }
-  window.dispatchEvent(new CustomEvent(NAVIGATE_EVENT));
 }
 
 export function usePathname(): string {
@@ -40,6 +61,9 @@ export function matchRoute(pathname: string): MatchedRoute {
   const clean = pathname.length > 1 ? pathname.replace(/\/+$/, '') : pathname;
   if (clean === '/') return { name: 'host_dashboard' };
   if (clean === '/host/quizzes/new') return { name: 'quiz_new' };
+  if (clean === '/login') return { name: 'login' };
+  if (clean === '/signup') return { name: 'signup' };
+  if (clean === '/reset-password') return { name: 'reset_password' };
 
   const editMatch = /^\/host\/quizzes\/([^/]+)$/.exec(clean);
   if (editMatch?.[1]) {

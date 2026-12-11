@@ -16,6 +16,11 @@ export function formatSeconds(ms: number): string {
   return `${(ms / 1000).toFixed(2)}s`;
 }
 
+/** Cumulative response time, one decimal: "24.6s" (features §5.4). */
+export function formatTotalSeconds(ms: number): string {
+  return `${(ms / 1000).toFixed(1)}s`;
+}
+
 export function formatPoints(points: number): string {
   return new Intl.NumberFormat('en-US').format(points);
 }

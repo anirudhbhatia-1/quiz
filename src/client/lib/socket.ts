@@ -8,6 +8,10 @@ let sharedSocket: QuizClientSocket | null = null;
 export function getSocket(): QuizClientSocket {
   if (!sharedSocket) {
     sharedSocket = io({ autoConnect: true }) as QuizClientSocket;
+  } else if (!sharedSocket.active && typeof sharedSocket.connect === 'function') {
+    // A manual disconnect() (e.g. the player pressed Leave) turns off auto-reconnect;
+    // the next page that needs the socket brings it back.
+    sharedSocket.connect();
   }
   return sharedSocket;
 }

@@ -1,0 +1,11 @@
+{
+  "name": "LiveQuiz",
+  "short_name": "LiveQuiz",
+  "description": "Host live quizzes for up to 50 players on any phone. No app or sign-up needed.",
+  "start_url": "/join",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#f2ede1",
+  "theme_color": "#f2ede1",
+  "icons": [{ "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }]
+}

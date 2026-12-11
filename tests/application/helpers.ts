@@ -174,12 +174,14 @@ export function assertInvariants(engine: RoomEngine, roomCode: string, broadcast
     }
   }
 
-  // 7. Committed player score matches closed questions only
+  // 7. Committed player score matches closed questions only (non-kicked players: a kicked
+  //    player's score is frozen at the kick, and an answer to the question open at that
+  //    moment is never committed; see architecture §4.5 #7).
   const maxClosedQuestion =
     diag.phase === 'QUESTION_REVEAL' || diag.phase === 'FINISHED'
       ? diag.currentQuestionIndex
       : diag.currentQuestionIndex - 1;
-  for (const player of diag.players) {
+  for (const player of diag.players.filter((p) => !p.kicked)) {
     const expectedScore = diag.submissions
       .filter((s) => s.playerId === player.playerId && s.questionIndex <= maxClosedQuestion)
       .reduce((sum, s) => sum + s.pointsAwarded, 0);

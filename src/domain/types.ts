@@ -60,6 +60,24 @@ export interface LeaderboardEntry {
   lastRoundPoints: number;
   rank: number;
   connected: boolean;
+  /** Consecutive correct answers up to the latest reveal. */
+  streak: number;
+  /** Places gained (+) or lost (-) at the latest reveal; null before the player's first ranked reveal. */
+  rankChange: number | null;
+}
+
+/** Fastest correct answer of one question (host reveal highlight). */
+export interface FastestAnswer {
+  displayName: string;
+  elapsedMs: number;
+}
+
+/** End-of-game highlights shown on the host's final screen. */
+export interface QuizAwards {
+  fastestAnswer: (FastestAnswer & { questionIndex: number }) | null;
+  longestStreak: { displayName: string; streak: number } | null;
+  /** Lowest share of correct answers among eligible players; null if no question had eligible players. */
+  toughestQuestion: { questionIndex: number; prompt: string; correctPct: number } | null;
 }
 
 export interface LobbyPlayerView {
@@ -124,6 +142,9 @@ export interface HostRevealPayload {
   optionCounts: number[];
   unansweredCount: number;
   leaderboardTop10: LeaderboardEntry[];
+  /** Players who picked the correct option. */
+  correctCount: number;
+  fastestCorrect: FastestAnswer | null;
 }
 
 export interface PlayerRoundResultPayload {
@@ -140,6 +161,9 @@ export interface PlayerRoundResultPayload {
   rank: number;
   totalPlayers: number;
   missedDueToLateJoin: boolean;
+  /** Consecutive correct answers including this round (0 after a miss). */
+  streak: number;
+  rankChange: number | null;
 }
 
 export interface HostFinishedPayload {
@@ -147,6 +171,7 @@ export interface HostFinishedPayload {
   quizTitle: string;
   podiumTop3: LeaderboardEntry[];
   standings: LeaderboardEntry[];
+  awards: QuizAwards;
 }
 
 export interface PlayerFinishedPayload {
@@ -157,6 +182,9 @@ export interface PlayerFinishedPayload {
   totalQuestions: number;
   totalCorrectResponseMs: number;
   podiumTop3: LeaderboardEntry[];
+  bestStreak: number;
+  /** The player's own fastest correct answer, or null if none were correct. */
+  fastestCorrectMs: number | null;
 }
 
 export interface PlayerHydrationSnapshot {

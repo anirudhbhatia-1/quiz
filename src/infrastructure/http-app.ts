@@ -1,8 +1,8 @@
 import { existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { extname, join } from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { z } from 'zod';
-import type { Clock } from '../application/ports.js';
+import { LOCAL_OWNER_ID, type AuthVerifier, type Clock } from '../application/ports.js';
 import type { QuizService } from '../application/quiz-service.js';
 import type { RoomEngine } from '../application/room-engine.js';
 import { safeEqualSecret } from '../application/safe-equal.js';
@@ -64,6 +64,23 @@ export interface HttpAppDeps {
   staticDir?: string;
   clock?: Clock;
   passcodeLimiter?: PasscodeLimiter;
+  /** Accounts mode: hosts log in with Supabase Auth and each sees only their own quizzes. */
+  auth?: {
+    verifier: AuthVerifier;
+    /** Public values the browser needs to talk to Supabase Auth (never a secret key). */
+    client: { url: string; publishableKey: string };
+  };
+}
+
+/** Bearer token from `Authorization: Bearer <jwt>`, or '' when absent. */
+function bearerToken(req: Request): string {
+  const header = req.header('authorization') ?? '';
+  return header.toLowerCase().startsWith('bearer ') ? header.slice(7).trim() : '';
+}
+
+/** The authenticated owner for this request, set by the host middleware. */
+function ownerOf(res: Response): string {
+  return (res.locals.ownerId as string | undefined) ?? LOCAL_OWNER_ID;
 }
 
 function sendError(
@@ -96,7 +113,7 @@ export function createHttpApp(deps: HttpAppDeps): express.Express {
     const origin = deps.corsOrigin;
     app.use((req, res, next) => {
       res.setHeader('Access-Control-Allow-Origin', origin);
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, x-host-passcode');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-host-passcode');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
       if (req.method === 'OPTIONS') {
         res.status(204).end();
@@ -118,7 +135,19 @@ export function createHttpApp(deps: HttpAppDeps): express.Express {
     res.json({ ok: true });
   });
 
-  app.get('/api/host/status', (req, res) => {
+  app.get('/api/host/status', async (req, res) => {
+    if (deps.auth) {
+      const token = bearerToken(req);
+      const user = token ? await deps.auth.verifier.verify(token) : null;
+      res.json({
+        passcodeRequired: false,
+        authorized: user !== null,
+        publicBaseUrl,
+        auth: deps.auth.client,
+        account: user ? { email: user.email } : null,
+      });
+      return;
+    }
     if (!passcodeRequired) {
       res.json({ passcodeRequired: false, authorized: true, publicBaseUrl });
       return;
@@ -147,8 +176,20 @@ export function createHttpApp(deps: HttpAppDeps): express.Express {
     res.json(deps.roomEngine.getPublicRoomInfo(req.params.code ?? ''));
   });
 
-  // Passcode gate on host authoring and room creation
-  const requireHostPasscode = (req: Request, res: Response, next: NextFunction): void => {
+  // Host gate on authoring and room creation: a Supabase login in accounts mode, else the optional passcode.
+  const requireHostPasscode = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    if (deps.auth) {
+      const token = bearerToken(req);
+      const user = token ? await deps.auth.verifier.verify(token) : null;
+      if (!user) {
+        sendError(res, 401, 'UNAUTHORIZED_HOST', 'Log in to manage quizzes.');
+        return;
+      }
+      res.locals.ownerId = user.userId;
+      next();
+      return;
+    }
+    res.locals.ownerId = LOCAL_OWNER_ID;
     if (!passcodeRequired) {
       next();
       return;
@@ -170,12 +211,15 @@ export function createHttpApp(deps: HttpAppDeps): express.Express {
   app.use('/api/quizzes', requireHostPasscode);
   app.use('/api/rooms', requireHostPasscode);
 
-  app.get('/api/quizzes', (_req, res) => {
-    res.json(deps.quizService.listQuizzes());
+  app.get('/api/quizzes', async (_req, res) => {
+    const owner = ownerOf(res);
+    // New accounts start with the sample quiz (once per account; see QuizService.ensureStarterQuiz).
+    if (deps.auth) await deps.quizService.ensureStarterQuiz(owner);
+    res.json(await deps.quizService.listQuizzes(owner));
   });
 
-  app.get('/api/quizzes/:id', (req, res) => {
-    const quiz = deps.quizService.getQuiz(req.params.id ?? '');
+  app.get('/api/quizzes/:id', async (req, res) => {
+    const quiz = await deps.quizService.getQuiz(req.params.id ?? '', ownerOf(res));
     if (!quiz) {
       sendError(res, 404, 'QUIZ_NOT_FOUND', 'Quiz not found.');
       return;
@@ -183,8 +227,8 @@ export function createHttpApp(deps: HttpAppDeps): express.Express {
     res.json(quiz);
   });
 
-  app.post('/api/quizzes', (req, res) => {
-    const result = deps.quizService.createQuiz(req.body);
+  app.post('/api/quizzes', async (req, res) => {
+    const result = await deps.quizService.createQuiz(ownerOf(res), req.body);
     if (!result.ok) {
       sendError(res, 400, result.error.code, result.error.message, result.error.details);
       return;
@@ -192,8 +236,8 @@ export function createHttpApp(deps: HttpAppDeps): express.Express {
     res.status(201).json(result.value);
   });
 
-  app.put('/api/quizzes/:id', (req, res) => {
-    const result = deps.quizService.updateQuiz(req.params.id ?? '', req.body);
+  app.put('/api/quizzes/:id', async (req, res) => {
+    const result = await deps.quizService.updateQuiz(req.params.id ?? '', ownerOf(res), req.body);
     if (!result.ok) {
       const status = result.error.code === 'QUIZ_NOT_FOUND' ? 404 : 400;
       sendError(res, status, result.error.code, result.error.message, result.error.details);
@@ -202,8 +246,8 @@ export function createHttpApp(deps: HttpAppDeps): express.Express {
     res.json(result.value);
   });
 
-  app.post('/api/quizzes/:id/duplicate', (req, res) => {
-    const result = deps.quizService.duplicateQuiz(req.params.id ?? '');
+  app.post('/api/quizzes/:id/duplicate', async (req, res) => {
+    const result = await deps.quizService.duplicateQuiz(req.params.id ?? '', ownerOf(res));
     if (!result.ok) {
       sendError(res, 404, 'QUIZ_NOT_FOUND', result.error.message);
       return;
@@ -211,8 +255,8 @@ export function createHttpApp(deps: HttpAppDeps): express.Express {
     res.status(201).json(result.value);
   });
 
-  app.delete('/api/quizzes/:id', (req, res) => {
-    const deleted = deps.quizService.deleteQuiz(req.params.id ?? '');
+  app.delete('/api/quizzes/:id', async (req, res) => {
+    const deleted = await deps.quizService.deleteQuiz(req.params.id ?? '', ownerOf(res));
     if (!deleted) {
       sendError(res, 404, 'QUIZ_NOT_FOUND', 'Quiz not found.');
       return;
@@ -220,7 +264,7 @@ export function createHttpApp(deps: HttpAppDeps): express.Express {
     res.status(204).end();
   });
 
-  app.post('/api/rooms', (req, res) => {
+  app.post('/api/rooms', async (req, res) => {
     const parsed = createRoomBodySchema.safeParse(req.body);
     if (!parsed.success) {
       sendError(
@@ -232,7 +276,8 @@ export function createHttpApp(deps: HttpAppDeps): express.Express {
       return;
     }
 
-    const quiz = deps.quizService.getQuiz(parsed.data.quizId);
+    // Only the quiz's owner can open a room for it.
+    const quiz = await deps.quizService.getQuiz(parsed.data.quizId, ownerOf(res));
     if (!quiz) {
       sendError(res, 404, 'QUIZ_NOT_FOUND', 'This quiz no longer exists.');
       return;
@@ -256,6 +301,23 @@ export function createHttpApp(deps: HttpAppDeps): express.Express {
 
   if (deps.staticDir && existsSync(deps.staticDir)) {
     const staticRoot = deps.staticDir;
+    // Pre-compressed assets (scripts/precompress.mjs): ~70% fewer bytes when a room of phones joins at once.
+    app.use('/assets', (req, res, next) => {
+      if ((req.method !== 'GET' && req.method !== 'HEAD') || !/^\/[\w.-]+$/.test(req.path)) return next();
+      const accept = String(req.headers['accept-encoding'] ?? '');
+      const file = join(staticRoot, 'assets', req.path.slice(1));
+      for (const [encoding, suffix] of [['br', '.br'], ['gzip', '.gz']] as const) {
+        if (new RegExp(`\\b${encoding}\\b`).test(accept) && existsSync(file + suffix)) {
+          res.setHeader('Content-Encoding', encoding);
+          res.setHeader('Vary', 'Accept-Encoding');
+          res.type(extname(file));
+          res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          res.sendFile(file + suffix);
+          return;
+        }
+      }
+      next();
+    });
     app.use('/assets', express.static(join(staticRoot, 'assets'), { maxAge: '365d', immutable: true }));
     app.use(express.static(staticRoot, { index: false }));
     app.get('/{*splat}', (_req, res) => {

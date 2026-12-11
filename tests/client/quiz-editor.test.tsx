@@ -3,7 +3,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { PasscodeGate } from '../../src/client/components/PasscodeGate.js';
 import { ApiError } from '../../src/client/lib/api.js';
-import { QuizEditor } from '../../src/client/pages/QuizEditor.js';
+import { QuizEditor, QuizEditorPage } from '../../src/client/pages/QuizEditor.js';
 import type { QuizInput } from '../../src/domain/types.js';
 
 describe('QuizEditor', () => {
@@ -155,5 +155,36 @@ describe('QuizEditor', () => {
     expect(screen.getByLabelText(/question 1 prompt/i)).toHaveValue('Keep me?');
 
     fetchSpy.mockRestore();
+  });
+
+  it('shows a retryable load error in edit mode instead of an empty editor', async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: { code: 'INTERNAL_ERROR', message: 'boom' } }), { status: 500 }),
+      );
+    render(<QuizEditorPage quizId="quiz-1" />);
+    expect(await screen.findByRole('heading', { name: "Couldn't load this quiz." })).toBeInTheDocument();
+    expect(screen.queryByLabelText(/quiz title/i)).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument();
+    fetchSpy.mockRestore();
+  });
+
+  it('keeps unsaved-changes protection when the save did not happen (quiz deleted elsewhere)', async () => {
+    const onSave = vi.fn().mockResolvedValue('not_saved');
+    const onCancel = vi.fn();
+    render(<QuizEditor onSave={onSave} onCancel={onCancel} />);
+
+    fireEvent.change(screen.getByLabelText(/quiz title/i), { target: { value: 'Draft' } });
+    fireEvent.change(screen.getByLabelText(/question 1 prompt/i), { target: { value: 'Q?' } });
+    fireEvent.change(screen.getByLabelText(/question 1 option a/i), { target: { value: 'Yes' } });
+    fireEvent.change(screen.getByLabelText(/question 1 option b/i), { target: { value: 'No' } });
+    fireEvent.click(screen.getByRole('button', { name: /save quiz/i }));
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
+
+    // Still dirty: Cancel asks before discarding instead of leaving straight away.
+    fireEvent.click(screen.getByRole('button', { name: /^cancel$/i }));
+    expect(onCancel).not.toHaveBeenCalled();
+    expect(screen.getByText(/discard changes\?/i)).toBeInTheDocument();
   });
 });

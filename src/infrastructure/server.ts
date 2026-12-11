@@ -1,17 +1,24 @@
 import { createServer, type Server as HttpServer } from 'node:http';
 import type express from 'express';
 import { Server } from 'socket.io';
-import type { Clock } from '../application/ports.js';
+import type { Clock, QuizRepository } from '../application/ports.js';
 import { QuizService } from '../application/quiz-service.js';
 import { RoomEngine } from '../application/room-engine.js';
 import { CLEANUP_INTERVAL_MS } from '../domain/constants.js';
 import type { ClientToServerEvents, ServerToClientEvents } from '../domain/types.js';
 import { createHttpApp, createPasscodeLimiter } from './http-app.js';
 import { attachSocketGateway, createSocketBroadcaster, type SocketData } from './socket-gateway.js';
+import { PostgresQuizRepository } from './postgres-quiz-repo.js';
 import { SqliteQuizRepository } from './sqlite-quiz-repo.js';
+import { createSupabaseAuthVerifier } from './supabase-auth.js';
 
 export interface QuizServerOptions {
   dbPath?: string;
+  /** Postgres (e.g. Supabase session pooler) URL; when set, quizzes are stored there instead of SQLite. */
+  databaseUrl?: string;
+  /** Supabase Auth: with both set, hosts log in and each owns their quizzes. */
+  supabaseUrl?: string;
+  supabasePublishableKey?: string;
   hostPasscode?: string;
   corsOrigin?: string;
   publicUrl?: string;
@@ -26,13 +33,27 @@ export interface QuizServerInstance {
   httpServer: HttpServer;
   quizService: QuizService;
   roomEngine: RoomEngine;
+  /** Resolves when storage is ready (Postgres migrations done); rejects if the database is unreachable. */
+  ready: Promise<void>;
   shutdown(): Promise<void>;
 }
 
 export function createQuizServer(options?: QuizServerOptions): QuizServerInstance {
-  const repo = new SqliteQuizRepository(options?.dbPath ?? './data/quiz.sqlite');
+  const pgRepo = options?.databaseUrl ? new PostgresQuizRepository({ connectionString: options.databaseUrl }) : null;
+  const repo: QuizRepository = pgRepo ?? new SqliteQuizRepository(options?.dbPath ?? './data/quiz.sqlite');
   const quizService = new QuizService(repo);
-  quizService.ensureStarterQuiz();
+  const auth =
+    options?.supabaseUrl && options.supabasePublishableKey
+      ? {
+          verifier: createSupabaseAuthVerifier(options.supabaseUrl),
+          client: { url: options.supabaseUrl.replace(/\/+$/, ''), publishableKey: options.supabasePublishableKey },
+        }
+      : undefined;
+  // Accounts mode seeds each new account on first visit instead (http-app GET /api/quizzes).
+  const ready = (pgRepo ? pgRepo.whenReady() : Promise.resolve()).then(() =>
+    auth ? undefined : quizService.ensureStarterQuiz(),
+  );
+  ready.catch(() => {});
 
   const clock: Clock = {
     nowMono: () => performance.now(),
@@ -59,6 +80,7 @@ export function createQuizServer(options?: QuizServerOptions): QuizServerInstanc
 
   roomEngine = new RoomEngine(createSocketBroadcaster(io), clock, {
     maxActiveRooms: options?.maxActiveRooms,
+    onQuestionClosed: (info) => console.log(JSON.stringify({ event: 'question_closed', ...info })),
   });
 
   appHandler = createHttpApp({
@@ -71,6 +93,7 @@ export function createQuizServer(options?: QuizServerOptions): QuizServerInstanc
     staticDir: options?.staticDir,
     clock,
     passcodeLimiter,
+    auth,
   });
 
   attachSocketGateway(io, roomEngine, clock);
@@ -96,8 +119,8 @@ export function createQuizServer(options?: QuizServerOptions): QuizServerInstanc
         httpServer.closeAllConnections();
       });
     }
-    repo.close();
+    await repo.close();
   };
 
-  return { app: appHandler, io, httpServer, quizService, roomEngine, shutdown };
+  return { app: appHandler, io, httpServer, quizService, roomEngine, ready, shutdown };
 }

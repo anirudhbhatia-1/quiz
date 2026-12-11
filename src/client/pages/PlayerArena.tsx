@@ -1,4 +1,4 @@
-import { Check, CheckCircle2, XCircle } from 'lucide-react';
+import { Check, CheckCircle2, Flame, TrendingDown, TrendingUp, X, XCircle } from 'lucide-react';
 import { useCallback, useEffect, useReducer, useRef, useState } from 'react';
 import type {
   PlayerFinishedPayload,
@@ -7,12 +7,17 @@ import type {
   PlayerRoomStatusPayload,
   PlayerRoundResultPayload,
 } from '../../domain/types.js';
+import { Confetti } from '../components/Confetti.js';
 import { CountdownTimer } from '../components/CountdownTimer.js';
 import { LeaderboardTable } from '../components/LeaderboardTable.js';
 import { OptionGrid } from '../components/OptionGrid.js';
-import { formatPoints, formatSeconds } from '../lib/format.js';
+import { SoundToggle } from '../components/SoundToggle.js';
+import { playCue } from '../lib/sound.js';
+import { useDocumentTitle } from '../lib/useDocumentTitle.js';
+import { getErrorMessage } from '../lib/errors.js';
+import { formatPoints, formatSeconds, formatTotalSeconds } from '../lib/format.js';
 import { Link, navigate } from '../lib/router.js';
-import { clearPlayerSession, getPlayerSession } from '../lib/session.js';
+import { clearPlayerSession, getPlayerSession, hasStorageWarning } from '../lib/session.js';
 import { emitWithTimeout, getSocket } from '../lib/socket.js';
 
 type PlayerView =
@@ -45,8 +50,12 @@ interface PlayerArenaState {
   finalResult: PlayerFinishedPayload | null;
   roomClosedInFinal: boolean;
   exitHeading: string;
+  /** Exit-screen button label (features §6): "Join a room" or "Join another room". */
+  exitCta: string;
   rateLimitNote: string | null;
   lateBanner: boolean;
+  /** Retryable error when the rejoin command fails or times out (architecture §9.3). */
+  joinError: string | null;
 }
 
 type Action =
@@ -54,14 +63,15 @@ type Action =
   | { type: 'status'; payload: PlayerRoomStatusPayload }
   | { type: 'question_show'; payload: PlayerQuestionPayload }
   | { type: 'submitting'; optionIndex: number }
-  | { type: 'answer_locked'; optionIndex: number }
+  | { type: 'answer_locked'; optionIndex: number; questionIndex: number }
   | { type: 'time_up' }
-  | { type: 'rate_limit_reopen' }
+  | { type: 'rate_limit_reopen'; questionIndex: number }
   | { type: 'round_result'; payload: PlayerRoundResultPayload }
   | { type: 'game_finished'; payload: PlayerFinishedPayload }
   | { type: 'kicked'; reason: string }
   | { type: 'room_closed'; reason: string }
   | { type: 'room_gone'; heading: string }
+  | { type: 'join_error'; message: string | null }
   | { type: 'replaced' }
   | { type: 'hide_late_banner' }
   | { type: 'clear_rate_note' };
@@ -84,8 +94,10 @@ const INITIAL_STATE: PlayerArenaState = {
   finalResult: null,
   roomClosedInFinal: false,
   exitHeading: '',
+  exitCta: 'Join a room',
   rateLimitNote: null,
   lateBanner: false,
+  joinError: null,
 };
 
 function reducer(state: PlayerArenaState, action: Action): PlayerArenaState {
@@ -99,10 +111,12 @@ function reducer(state: PlayerArenaState, action: Action): PlayerArenaState {
         playerCount: s.playerCount,
         maxPlayers: s.maxPlayers,
         hostConnected: s.hostConnected,
-        previousScore: state.totalScore,
+        // First hydration after a refresh shows the total directly instead of counting up from 0.
+        previousScore: state.view === 'connecting' ? s.totalScore : state.totalScore,
         totalScore: s.totalScore,
         currentRank: s.currentRank,
         rateLimitNote: null,
+        joinError: null,
       };
       if (s.phase === 'LOBBY') {
         return { ...base, view: 'lobby', currentQuestionIndex: -1 };
@@ -173,6 +187,15 @@ function reducer(state: PlayerArenaState, action: Action): PlayerArenaState {
         rateLimitNote: null,
       };
     case 'answer_locked':
+      // The last answer auto-closes the round, and the server sends player:round_result
+      // before it acks that answer. A late ack must not drag the reveal (or a newer
+      // question) back to "Answer locked in".
+      if (
+        (state.view !== 'submitting' && state.view !== 'question' && state.view !== 'timeUp') ||
+        state.currentQuestionIndex !== action.questionIndex
+      ) {
+        return state;
+      }
       return {
         ...state,
         view: 'locked',
@@ -184,6 +207,11 @@ function reducer(state: PlayerArenaState, action: Action): PlayerArenaState {
       }
       return { ...state, view: 'timeUp' };
     case 'rate_limit_reopen':
+      // Only reopen the same question if we are still waiting on that submit;
+      // a countdown expiry, reveal or next question in the meantime wins.
+      if (state.view !== 'submitting' || state.currentQuestionIndex !== action.questionIndex) {
+        return state;
+      }
       return {
         ...state,
         view: 'question',
@@ -219,6 +247,7 @@ function reducer(state: PlayerArenaState, action: Action): PlayerArenaState {
         ...state,
         view: 'exit',
         exitHeading: action.reason || 'You were removed from this room by the host.',
+        exitCta: 'Join a room',
       };
     case 'room_closed':
       if (state.view === 'final') {
@@ -231,9 +260,12 @@ function reducer(state: PlayerArenaState, action: Action): PlayerArenaState {
           action.reason === 'This room expired.'
             ? 'This room expired.'
             : 'The host ended this session.',
+        exitCta: 'Join a room',
       };
     case 'room_gone':
-      return { ...state, view: 'exit', exitHeading: action.heading };
+      return { ...state, view: 'exit', exitHeading: action.heading, exitCta: 'Join another room' };
+    case 'join_error':
+      return { ...state, joinError: action.message };
     case 'replaced':
       return { ...state, view: 'replaced' };
     case 'hide_late_banner':
@@ -293,12 +325,17 @@ export function PlayerArena({ roomCode }: { roomCode: string }) {
           });
           return;
         }
+        dispatch({ type: 'join_error', message: getErrorMessage(ack.error.code, ack.error.message) });
         return;
       }
 
       dispatch({ type: 'hydrate', snapshot: ack.data.hydration });
     } catch {
-      // Wait for next socket connect event
+      // Ack timeout: the next `connect` retries automatically; if the socket stayed
+      // connected, nothing else will, so offer a manual retry.
+      if (getSocket().connected) {
+        dispatch({ type: 'join_error', message: "Couldn't rejoin the room. Check your connection and try again." });
+      }
     }
   }, [code]);
 
@@ -313,6 +350,7 @@ export function PlayerArena({ roomCode }: { roomCode: string }) {
 
     const onConnect = () => {
       setSocketConnected(true);
+      setLiveStatus('Connected');
       if (!replacedRef.current) {
         void rejoin();
       }
@@ -365,9 +403,15 @@ export function PlayerArena({ roomCode }: { roomCode: string }) {
     };
   }, [code, rejoin]);
 
+  // Move focus only when the screen really changes. The question, submitting, locked and
+  // time-up states are one screen, so focus stays on the option the player just pressed.
+  const focusScreen =
+    state.view === 'question' || state.view === 'submitting' || state.view === 'locked' || state.view === 'timeUp'
+      ? 'question'
+      : state.view;
   useEffect(() => {
     headingRef.current?.focus();
-  }, [state.view, state.currentQuestionIndex]);
+  }, [focusScreen, state.currentQuestionIndex]);
 
   useEffect(() => {
     if (!state.lateBanner) return;
@@ -404,6 +448,12 @@ export function PlayerArena({ roomCode }: { roomCode: string }) {
   useEffect(() => {
     if (state.view === 'locked') {
       setLiveStatus('Answer locked in');
+    } else if (state.view === 'timeUp') {
+      setLiveStatus("Time's up for this question");
+    } else if (state.view === 'final' && state.finalResult) {
+      setLiveStatus(
+        `Game over. You finished rank ${state.finalResult.rank} of ${state.finalResult.totalPlayers} with ${state.finalResult.totalScore} points.`,
+      );
     } else if (state.view === 'reveal' && state.lastRoundResult) {
       const r = state.lastRoundResult;
       if (r.isCorrect) {
@@ -414,13 +464,41 @@ export function PlayerArena({ roomCode }: { roomCode: string }) {
         setLiveStatus(`Incorrect. Zero points. Rank ${r.rank} of ${r.totalPlayers}.`);
       }
     }
+  }, [state.view, state.lastRoundResult, state.finalResult]);
+
+  useEffect(() => {
+    if (state.rateLimitNote) setLiveStatus(state.rateLimitNote);
+  }, [state.rateLimitNote]);
+
+  useDocumentTitle(
+    state.view === 'final'
+      ? `Results · Room ${code}`
+      : state.view === 'question' || state.view === 'submitting' || state.view === 'locked' || state.view === 'timeUp'
+        ? `Question ${state.currentQuestionIndex + 1} · Room ${code}`
+        : `Room ${code}`,
+  );
+
+  // Sound cues (players are muted by default). One cue per revealed question / final result.
+  const cuedRevealRef = useRef(-1);
+  useEffect(() => {
+    const r = state.lastRoundResult;
+    if (state.view !== 'reveal' || !r || cuedRevealRef.current === r.questionIndex) return;
+    cuedRevealRef.current = r.questionIndex;
+    playCue('player', r.isCorrect ? 'correct' : 'wrong');
   }, [state.view, state.lastRoundResult]);
+  const cuedFinalRef = useRef(false);
+  useEffect(() => {
+    if (state.view !== 'final' || !state.finalResult || cuedFinalRef.current) return;
+    cuedFinalRef.current = true;
+    playCue('player', state.finalResult.rank <= 3 ? 'fanfare' : 'reveal');
+  }, [state.view, state.finalResult]);
 
   const handleSelectOption = useCallback(
     async (optionIndex: number) => {
       const stored = getPlayerSession(code);
       if (!stored || !state.activeQuestion || !socketConnected || state.view !== 'question') return;
 
+      const questionIndex = state.activeQuestion.questionIndex;
       dispatch({ type: 'submitting', optionIndex });
       try {
         const ack = await emitWithTimeout(getSocket(), 'player:answer', {
@@ -431,13 +509,13 @@ export function PlayerArena({ roomCode }: { roomCode: string }) {
         });
 
         if (ack.ok) {
-          dispatch({ type: 'answer_locked', optionIndex: ack.data.optionIndex });
+          dispatch({ type: 'answer_locked', optionIndex: ack.data.optionIndex, questionIndex });
           return;
         }
 
         switch (ack.error.code) {
           case 'ALREADY_ANSWERED':
-            dispatch({ type: 'answer_locked', optionIndex });
+            dispatch({ type: 'answer_locked', optionIndex, questionIndex });
             void rejoin();
             break;
           case 'ANSWER_WINDOW_CLOSED':
@@ -447,9 +525,10 @@ export function PlayerArena({ roomCode }: { roomCode: string }) {
           case 'INVALID_PHASE':
             void rejoin();
             break;
-          case 'RATE_LIMITED':
-            window.setTimeout(() => dispatch({ type: 'rate_limit_reopen' }), 1_000);
+          case 'RATE_LIMITED': {
+            window.setTimeout(() => dispatch({ type: 'rate_limit_reopen', questionIndex }), 1_000);
             break;
+          }
           case 'PLAYER_KICKED':
             clearPlayerSession(code);
             dispatch({ type: 'kicked', reason: ack.error.message });
@@ -479,58 +558,98 @@ export function PlayerArena({ roomCode }: { roomCode: string }) {
     return null;
   }
 
+  const phaseKey =
+    state.view === 'question' || state.view === 'submitting' || state.view === 'locked' || state.view === 'timeUp'
+      ? `question-${state.activeQuestion?.questionIndex ?? 0}`
+      : state.view === 'reveal'
+        ? `reveal-${state.lastRoundResult?.questionIndex ?? 0}`
+        : state.view;
+
   return (
-    <main className="min-h-screen bg-slate-950 text-slate-100 px-4 py-6">
+    <main className="min-h-[100dvh] bg-paper text-ink px-3 py-4 sm:px-6 sm:py-8">
       <div className="sr-only" aria-live="polite">
         {liveStatus}
       </div>
 
+      {hasStorageWarning() && (
+        <p className="mx-auto max-w-2xl mb-4 rounded-xl border-2 border-ink bg-sun-soft px-4 py-2 text-center text-xs text-ink">
+          This browser blocked session storage. Don&apos;t refresh this page or you&apos;ll lose your spot.
+        </p>
+      )}
       {!socketConnected && state.view !== 'exit' && state.view !== 'replaced' && (
         <div
-          role="status"
-          className="mx-auto max-w-2xl mb-4 rounded-xl border border-amber-700 bg-amber-950/70 px-4 py-2 text-center text-sm font-medium text-amber-200"
+          aria-hidden="true"
+          className="mx-auto max-w-2xl mb-4 rounded-xl border-2 border-ink bg-sun-soft px-4 py-2 text-center text-sm font-medium text-ink"
         >
           Reconnecting...
         </div>
       )}
 
-      <div className="mx-auto max-w-2xl">
+      {/* Keyed so each phase (and each new question) animates in; locking an answer doesn't re-trigger it. */}
+      <div key={phaseKey} className="mx-auto max-w-2xl motion-safe:animate-screen-in">
         {state.view === 'connecting' && (
-          <div className="rounded-2xl border border-slate-800 bg-slate-900 p-8 text-center">
-            <h1 ref={headingRef} tabIndex={-1} className="text-xl font-bold text-white outline-none">
+          <div className="rounded-2xl shadow-brutal border-2 border-ink bg-card p-8 text-center">
+            <h1 ref={headingRef} tabIndex={-1} className="text-xl font-bold text-ink outline-none">
               Connecting...
             </h1>
+            {state.joinError && (
+              <div className="mt-4 space-y-3">
+                <p role="alert" className="text-sm text-danger">
+                  {state.joinError}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    dispatch({ type: 'join_error', message: null });
+                    const socket = getSocket();
+                    if (socket.connected) void rejoin();
+                    else socket.connect();
+                  }}
+                  className="min-h-[44px] rounded-lg bg-sun hover:bg-sun-soft px-5 py-2.5 text-sm font-semibold text-ink cursor-pointer border-2 border-ink shadow-brutal-sm font-bold"
+                >
+                  Try again
+                </button>
+              </div>
+            )}
           </div>
         )}
 
         {state.view === 'lobby' && (
-          <div className="rounded-2xl border border-slate-800 bg-slate-900 p-6 space-y-5 text-center">
-            <div className="flex items-center justify-between text-xs text-slate-400">
-              <span className="font-mono font-bold text-slate-200">Room {code}</span>
-              <span>{socketConnected ? 'Connected' : 'Reconnecting...'}</span>
+          <div className="rounded-2xl shadow-brutal border-2 border-ink bg-card p-6 space-y-5 text-center">
+            <div className="flex items-center justify-between text-xs text-muted">
+              <span className="border-2 border-ink bg-sun px-2 py-0.5 font-display tracking-[0.12em] text-ink">Room {code}</span>
+              <span className="inline-flex items-center gap-2">
+                {socketConnected ? 'Connected' : 'Reconnecting...'}
+                <SoundToggle role="player" />
+              </span>
             </div>
-            <h1 ref={headingRef} tabIndex={-1} className="text-2xl font-bold text-white outline-none">
+            <h1 ref={headingRef} tabIndex={-1} className="text-3xl uppercase text-ink outline-none">
               {state.quizTitle || 'Quiz Lobby'}
             </h1>
-            <div className="rounded-xl bg-slate-800/80 p-4">
-              <p className="text-lg font-semibold text-emerald-300">
+            <div className="border-[3px] border-ink bg-mint p-4 shadow-brutal-sm">
+              <p className="font-display text-lg uppercase text-ink">
                 You&apos;re in as <span className="break-words [overflow-wrap:anywhere]">{sessionDisplayName}</span>
               </p>
-              <p className="text-sm text-slate-300 mt-1 tabular-nums">
+              <p className="text-sm text-muted mt-1 tabular-nums">
                 {state.playerCount} / {state.maxPlayers} joined
               </p>
             </div>
-            <p className="text-slate-300">Waiting for the host to start...</p>
-            {!state.hostConnected && <p className="text-xs text-amber-300">Host is reconnecting...</p>}
-            <div className="pt-2 border-t border-slate-800 space-y-2">
+            <p className="text-muted">Waiting for the host to start...</p>
+            {!state.hostConnected && <p className="text-xs text-warn">Host is reconnecting...</p>}
+            <div className="pt-2 border-t-2 border-ink space-y-2">
               <Link
                 href="/join"
-                onClick={() => clearPlayerSession(code)}
-                className="min-h-[44px] inline-flex items-center justify-center rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 px-4 py-2 text-sm text-slate-200"
+                onClick={() => {
+                  clearPlayerSession(code);
+                  // Drop this socket's binding so the host sees the player as offline
+                  // and the reserved spot doesn't block the all-answered auto-close.
+                  getSocket().disconnect();
+                }}
+                className="min-h-[44px] inline-flex items-center justify-center border-2 border-ink bg-card hover:bg-sun px-4 py-2 text-sm font-semibold text-ink shadow-brutal-sm"
               >
                 Leave
               </Link>
-              <p className="text-xs text-slate-400">Your spot stays reserved until the host removes it.</p>
+              <p className="text-xs text-muted">Your spot stays reserved until the host removes it.</p>
             </div>
           </div>
         )}
@@ -546,10 +665,10 @@ export function PlayerArena({ roomCode }: { roomCode: string }) {
               </h1>
 
               <div className="flex items-center justify-between text-sm">
-                <span className="font-semibold text-slate-300 tabular-nums">
-                  Q {state.activeQuestion.questionIndex + 1}/{state.activeQuestion.totalQuestions}
+                <span className="bg-ink px-2.5 py-1 font-display text-card tabular-nums">
+                  Q{state.activeQuestion.questionIndex + 1}/{state.activeQuestion.totalQuestions}
                 </span>
-                <span className="font-bold text-white tabular-nums">{formatPoints(displayScore)} pts</span>
+                <span className="font-display text-base text-ink tabular-nums">{formatPoints(displayScore)} pts</span>
               </div>
 
               <CountdownTimer
@@ -560,22 +679,22 @@ export function PlayerArena({ roomCode }: { roomCode: string }) {
               />
 
               {state.lateBanner && (
-                <div className="rounded-xl border border-indigo-700 bg-indigo-950/70 px-4 py-2 text-sm text-indigo-200 text-center">
+                <div className="rounded-xl border-2 border-ink bg-sky px-4 py-2 text-sm text-ink text-center">
                   You joined mid-question. Answer quickly!
                 </div>
               )}
 
               {state.rateLimitNote && (
-                <div role="alert" className="rounded-xl border border-amber-700 bg-amber-950/70 px-4 py-2 text-sm text-amber-200 text-center">
+                <div className="rounded-xl border-2 border-ink bg-sun-soft px-4 py-2 text-sm text-ink text-center">
                   {state.rateLimitNote}
                 </div>
               )}
 
-              <div className="rounded-2xl border border-slate-800 bg-slate-900 p-5">
+              <div className="border-[3px] border-ink bg-card p-4 sm:p-5">
                 <h2
                   ref={headingRef}
                   tabIndex={-1}
-                  className="text-xl sm:text-2xl font-bold text-white leading-snug break-words outline-none"
+                  className="text-xl sm:text-2xl uppercase text-ink leading-tight break-words outline-none"
                 >
                   {state.activeQuestion.prompt}
                 </h2>
@@ -585,20 +704,22 @@ export function PlayerArena({ roomCode }: { roomCode: string }) {
                 options={state.activeQuestion.options}
                 disabled={state.view !== 'question' || !socketConnected}
                 selectedIndex={state.selectedOptionIndex}
+                pending={state.view === 'submitting'}
                 onSelect={(idx) => void handleSelectOption(idx)}
               />
 
               {state.view === 'submitting' && (
-                <p className="text-center text-sm font-semibold text-indigo-300">Submitting...</p>
+                <p className="text-center text-sm font-semibold text-ink">Submitting...</p>
               )}
               {state.view === 'locked' && (
-                <div className="rounded-xl border border-emerald-700 bg-emerald-950/60 px-4 py-3 text-center text-sm font-semibold text-emerald-200">
+                <div className="border-[3px] border-ink bg-mint px-4 py-3 text-center font-display text-base uppercase text-ink">
                   Answer locked in
                 </div>
               )}
               {state.view === 'timeUp' && (
-                <div className="rounded-xl border border-slate-700 bg-slate-900 px-4 py-3 text-center text-sm font-semibold text-slate-300">
-                  Time&apos;s up, waiting for results...
+                <div className="rounded-xl border-2 border-ink bg-card px-4 py-3 text-center text-sm font-semibold text-muted">
+                  Time&apos;s up for this question
+                  <span className="block mt-1 text-xs font-normal text-muted">Waiting for results...</span>
                 </div>
               )}
             </div>
@@ -607,26 +728,27 @@ export function PlayerArena({ roomCode }: { roomCode: string }) {
         {state.view === 'reveal' && state.lastRoundResult && (
           <div className="space-y-5">
             <div className="flex items-center justify-between text-sm">
-              <span className="font-semibold text-slate-300 tabular-nums">
-                Q {state.lastRoundResult.questionIndex + 1}/{state.lastRoundResult.totalQuestions}
+              <span className="bg-ink px-2.5 py-1 font-display text-card tabular-nums">
+                Q{state.lastRoundResult.questionIndex + 1}/{state.lastRoundResult.totalQuestions}
               </span>
-              <span className="font-bold text-white tabular-nums">{formatPoints(displayScore)} pts</span>
+              <span className="inline-flex items-center gap-2">
+                <span className="font-display text-base text-ink tabular-nums">{formatPoints(displayScore)} pts</span>
+                <SoundToggle role="player" />
+              </span>
             </div>
 
             <div
-              className={`rounded-2xl border p-6 text-center space-y-2 ${
-                state.lastRoundResult.isCorrect
-                  ? 'border-emerald-600 bg-emerald-950/60'
-                  : 'border-rose-700 bg-rose-950/50'
+              className={`border-[3px] border-ink p-5 sm:p-6 text-center space-y-2 shadow-brutal motion-safe:animate-pop-in ${
+                state.lastRoundResult.isCorrect ? 'bg-mint' : 'bg-blush'
               }`}
             >
               <div className="inline-flex items-center gap-2">
                 {state.lastRoundResult.isCorrect ? (
-                  <CheckCircle2 className="h-7 w-7 text-emerald-400" aria-hidden="true" />
+                  <CheckCircle2 className="h-8 w-8 text-ink" aria-hidden="true" />
                 ) : (
-                  <XCircle className="h-7 w-7 text-rose-400" aria-hidden="true" />
+                  <XCircle className="h-8 w-8 text-ink" aria-hidden="true" />
                 )}
-                <h1 ref={headingRef} tabIndex={-1} className="text-2xl font-extrabold text-white outline-none">
+                <h1 ref={headingRef} tabIndex={-1} className="text-2xl uppercase text-ink outline-none sm:text-3xl">
                   {state.lastRoundResult.isCorrect
                     ? `Correct! +${formatPoints(state.lastRoundResult.pointsAwarded)} pts`
                     : state.lastRoundResult.missedDueToLateJoin
@@ -638,19 +760,44 @@ export function PlayerArena({ roomCode }: { roomCode: string }) {
               </div>
 
               {state.lastRoundResult.isCorrect && state.lastRoundResult.elapsedMs !== null && (
-                <p className="text-sm text-emerald-200 tabular-nums">
+                <p className="text-sm text-ink tabular-nums">
                   Answered in {formatSeconds(state.lastRoundResult.elapsedMs)}
                 </p>
               )}
 
-              <p className="text-base font-semibold text-slate-100 tabular-nums">
+              <p className="text-base font-semibold text-ink tabular-nums">
                 Rank {state.lastRoundResult.rank} of {state.lastRoundResult.totalPlayers} · Total{' '}
                 {formatPoints(state.lastRoundResult.totalScore)} pts
               </p>
+
+              {(state.lastRoundResult.streak >= 2 ||
+                (state.lastRoundResult.rankChange !== null && state.lastRoundResult.rankChange !== 0)) && (
+                <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                  {state.lastRoundResult.streak >= 2 && (
+                    <span className="inline-flex items-center gap-1 border-2 border-ink bg-peach px-3 py-1 text-sm font-bold text-ink motion-safe:animate-bump">
+                      <Flame className="h-4 w-4" aria-hidden="true" />
+                      {state.lastRoundResult.streak} in a row
+                    </span>
+                  )}
+                  {state.lastRoundResult.rankChange !== null && state.lastRoundResult.rankChange > 0 && (
+                    <span className="inline-flex items-center gap-1 border-2 border-ink bg-mint px-3 py-1 text-sm font-bold text-ink">
+                      <TrendingUp className="h-4 w-4" aria-hidden="true" />
+                      Up {state.lastRoundResult.rankChange} {state.lastRoundResult.rankChange === 1 ? 'place' : 'places'}
+                    </span>
+                  )}
+                  {state.lastRoundResult.rankChange !== null && state.lastRoundResult.rankChange < 0 && (
+                    <span className="inline-flex items-center gap-1 border-2 border-ink bg-blush px-3 py-1 text-sm font-bold text-ink">
+                      <TrendingDown className="h-4 w-4" aria-hidden="true" />
+                      Down {-state.lastRoundResult.rankChange}{' '}
+                      {state.lastRoundResult.rankChange === -1 ? 'place' : 'places'}
+                    </span>
+                  )}
+                </div>
+              )}
             </div>
 
-            <div className="rounded-2xl border border-slate-800 bg-slate-900 p-5 space-y-3">
-              <p className="text-sm text-slate-400">{state.lastRoundResult.prompt}</p>
+            <div className="rounded-2xl shadow-brutal border-2 border-ink bg-card p-5 space-y-3">
+              <p className="text-sm text-muted">{state.lastRoundResult.prompt}</p>
               <ul className="space-y-2">
                 {state.lastRoundResult.options.map((opt, idx) => {
                   const isRight = idx === state.lastRoundResult!.correctIndex;
@@ -658,18 +805,24 @@ export function PlayerArena({ roomCode }: { roomCode: string }) {
                   return (
                     <li
                       key={idx}
-                      className={`rounded-xl border px-4 py-2.5 flex items-center justify-between gap-2 text-sm ${
+                      className={`border-ink px-4 py-2.5 flex items-center justify-between gap-2 text-sm ${
                         isRight
-                          ? 'border-emerald-500 bg-emerald-950/50 text-emerald-100 font-semibold'
+                          ? 'border-[3px] bg-mint text-ink font-bold'
                           : isPicked
-                            ? 'border-rose-600 bg-rose-950/40 text-rose-200'
-                            : 'border-slate-800 bg-slate-950/40 text-slate-400'
+                            ? 'border-2 bg-blush text-ink font-semibold'
+                            : 'border-2 bg-card text-muted'
                       }`}
                     >
                       <span className="break-words [overflow-wrap:anywhere]">{opt}</span>
                       <span className="shrink-0 inline-flex items-center gap-1">
                         {isPicked && <span className="text-xs">(Your pick)</span>}
-                        {isRight && <Check className="h-4 w-4 text-emerald-400" aria-hidden="true" />}
+                        {isRight && (
+                          <>
+                            <span className="text-xs">Correct</span>
+                            <Check className="h-4 w-4 text-success" aria-hidden="true" />
+                          </>
+                        )}
+                        {isPicked && !isRight && <X className="h-4 w-4 text-danger" aria-hidden="true" />}
                       </span>
                     </li>
                   );
@@ -677,7 +830,7 @@ export function PlayerArena({ roomCode }: { roomCode: string }) {
               </ul>
             </div>
 
-            <p className="text-center text-sm text-slate-400">
+            <p className="text-center text-sm text-muted">
               {state.hostConnected ? 'Waiting for host to advance...' : 'Host is reconnecting...'}
             </p>
           </div>
@@ -685,20 +838,35 @@ export function PlayerArena({ roomCode }: { roomCode: string }) {
 
         {state.view === 'final' && state.finalResult && (
           <div className="space-y-6">
-            <div className="rounded-2xl border border-indigo-700 bg-slate-900 p-6 text-center space-y-2">
-              <p className="text-xs uppercase tracking-wider text-indigo-300 font-semibold">{state.quizTitle}</p>
-              <h1 ref={headingRef} tabIndex={-1} className="text-3xl font-extrabold text-white tabular-nums outline-none">
+            {state.finalResult.rank <= 3 && <Confetti burstKey="final" />}
+            <div className="rounded-2xl shadow-brutal border-2 border-ink bg-card p-6 text-center space-y-2">
+              <p className="text-xs uppercase tracking-wider text-ink font-bold">{state.quizTitle}</p>
+              <h1 ref={headingRef} tabIndex={-1} className="text-4xl uppercase text-ink tabular-nums outline-none">
                 Rank {state.finalResult.rank} of {state.finalResult.totalPlayers}
               </h1>
-              <p className="text-2xl font-bold text-emerald-300 tabular-nums">
+              <p className="inline-block border-[3px] border-ink bg-sun px-3 py-1 font-display text-2xl text-ink tabular-nums">
                 {formatPoints(state.finalResult.totalScore)} pts
               </p>
-              <p className="text-sm text-slate-300 tabular-nums">
+              <p className="text-sm text-muted tabular-nums">
                 {state.finalResult.correctCount} / {state.finalResult.totalQuestions} correct ·{' '}
-                {formatSeconds(state.finalResult.totalCorrectResponseMs)} total response time
+                {formatTotalSeconds(state.finalResult.totalCorrectResponseMs)} total response time
               </p>
+              {(state.finalResult.bestStreak >= 2 || state.finalResult.fastestCorrectMs !== null) && (
+                <p className="text-sm text-muted tabular-nums">
+                  {state.finalResult.bestStreak >= 2 && <>Best streak: {state.finalResult.bestStreak} in a row</>}
+                  {state.finalResult.bestStreak >= 2 && state.finalResult.fastestCorrectMs !== null && ' · '}
+                  {state.finalResult.fastestCorrectMs !== null && (
+                    <>Fastest answer: {formatSeconds(state.finalResult.fastestCorrectMs)}</>
+                  )}
+                </p>
+              )}
+              {state.finalResult.rank <= 3 && (
+                <p className="font-display text-lg uppercase text-ink">
+                  {state.finalResult.rank === 1 ? 'Champion!' : 'You made the podium!'}
+                </p>
+              )}
               {state.roomClosedInFinal && (
-                <p className="pt-2 text-xs text-amber-300">The host closed this room.</p>
+                <p className="pt-2 text-xs text-warn">The host closed this room.</p>
               )}
             </div>
 
@@ -707,8 +875,8 @@ export function PlayerArena({ roomCode }: { roomCode: string }) {
         )}
 
         {state.view === 'replaced' && (
-          <div className="rounded-2xl border border-amber-700 bg-slate-900 p-8 text-center space-y-4">
-            <h1 ref={headingRef} tabIndex={-1} className="text-xl font-bold text-white outline-none">
+          <div className="rounded-2xl shadow-brutal border-2 border-ink bg-card p-8 text-center space-y-4">
+            <h1 ref={headingRef} tabIndex={-1} className="text-xl font-bold text-ink outline-none">
               You opened this game in another tab.
             </h1>
             <button
@@ -717,7 +885,7 @@ export function PlayerArena({ roomCode }: { roomCode: string }) {
                 replacedRef.current = false;
                 void rejoin();
               }}
-              className="min-h-[44px] rounded-lg bg-indigo-600 hover:bg-indigo-500 px-5 py-2.5 text-sm font-semibold text-white cursor-pointer"
+              className="min-h-[44px] rounded-lg bg-sun hover:bg-sun-soft px-5 py-2.5 text-sm font-semibold text-ink cursor-pointer border-2 border-ink shadow-brutal-sm font-bold"
             >
               Play here instead
             </button>
@@ -725,15 +893,15 @@ export function PlayerArena({ roomCode }: { roomCode: string }) {
         )}
 
         {state.view === 'exit' && (
-          <div className="rounded-2xl border border-slate-800 bg-slate-900 p-8 text-center space-y-4">
-            <h1 ref={headingRef} tabIndex={-1} className="text-xl font-bold text-white outline-none">
+          <div className="rounded-2xl shadow-brutal border-2 border-ink bg-card p-8 text-center space-y-4">
+            <h1 ref={headingRef} tabIndex={-1} className="text-xl font-bold text-ink outline-none">
               {state.exitHeading}
             </h1>
             <Link
               href="/join"
-              className="min-h-[44px] inline-flex items-center rounded-lg bg-indigo-600 hover:bg-indigo-500 px-5 py-2.5 text-sm font-semibold text-white"
+              className="min-h-[44px] inline-flex items-center rounded-lg bg-sun hover:bg-sun-soft px-5 py-2.5 text-sm font-semibold text-ink border-2 border-ink shadow-brutal-sm font-bold"
             >
-              Join another room
+              {state.exitCta}
             </Link>
           </div>
         )}

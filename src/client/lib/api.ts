@@ -1,4 +1,5 @@
 import type { ValidationIssue } from '../../domain/types.js';
+import { getAccessToken } from './account.js';
 import { clearHostPasscode, getHostPasscode } from './session.js';
 
 export class ApiError extends Error {
@@ -26,6 +27,11 @@ export async function apiFetch<T>(
   if (passcode) {
     headers.set('x-host-passcode', passcode);
   }
+  // Accounts mode: the signed-in host's Supabase access token.
+  if (path.startsWith('/api/') && !headers.has('Authorization')) {
+    const token = await getAccessToken();
+    if (token) headers.set('Authorization', `Bearer ${token}`);
+  }
 
   const response = await fetch(path, { ...init, headers });
   if (response.status === 204) {
@@ -45,6 +51,7 @@ export async function apiFetch<T>(
     if (response.status === 401 && code === 'UNAUTHORIZED_HOST') {
       clearHostPasscode();
       window.dispatchEvent(new CustomEvent('livequiz:passcode-required'));
+      window.dispatchEvent(new CustomEvent('livequiz:auth-required'));
     }
 
     throw new ApiError(response.status, code, message, errObj?.details);

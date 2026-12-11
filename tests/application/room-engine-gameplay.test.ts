@@ -393,4 +393,41 @@ describe('RoomEngine gameplay and timing', () => {
       engine.submitAnswer({ roomCode, sessionToken: p1.value.sessionToken, questionIndex: 0, optionIndex: 0 }),
     ).toMatchObject({ ok: false, error: { code: 'INVALID_PHASE' } });
   });
+
+  it('reports each question close exactly once with its reason (all_answered, host, timer)', () => {
+    const clock = createFakeClock();
+    const broadcaster = createFakeBroadcaster();
+    const closed: Array<{ questionIndex: number; reason: string; answeredCount: number }> = [];
+    const engine = new RoomEngine(broadcaster, clock, {
+      onQuestionClosed: ({ questionIndex, reason, answeredCount }) =>
+        closed.push({ questionIndex, reason, answeredCount }),
+    });
+    const created = engine.createRoom(makeSampleQuiz({ questionCount: 3, timeLimitSec: 10 }));
+    if (!created.ok) throw new Error('room failed');
+    const { roomCode, hostToken } = created.value;
+    const p1 = engine.joinPlayer({ roomCode, displayName: 'P1', socketId: 's1' });
+    const p2 = engine.joinPlayer({ roomCode, displayName: 'P2', socketId: 's2' });
+    if (!p1.ok || !p2.ok) throw new Error('join failed');
+
+    // Q0: everyone answers -> all_answered
+    engine.startGame({ roomCode, hostToken });
+    engine.submitAnswer({ roomCode, sessionToken: p1.value.sessionToken, questionIndex: 0, optionIndex: 0 });
+    engine.submitAnswer({ roomCode, sessionToken: p2.value.sessionToken, questionIndex: 0, optionIndex: 1 });
+    // A kick during reveal re-emits the reveal but must not count as another close.
+    engine.kickPlayer({ roomCode, hostToken, playerId: p2.value.playerId });
+
+    // Q1: host ends early -> host
+    engine.nextQuestion({ roomCode, hostToken });
+    engine.endQuestion({ roomCode, hostToken });
+
+    // Q2: nobody answers -> timer (time limit + grace)
+    engine.nextQuestion({ roomCode, hostToken });
+    clock.advance(10_000 + LATE_GRACE_MS);
+
+    expect(closed).toEqual([
+      { questionIndex: 0, reason: 'all_answered', answeredCount: 2 },
+      { questionIndex: 1, reason: 'host', answeredCount: 0 },
+      { questionIndex: 2, reason: 'timer', answeredCount: 0 },
+    ]);
+  });
 });

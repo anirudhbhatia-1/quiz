@@ -362,3 +362,37 @@ The connection banner ("Reconnecting...") is an overlay, not a view. It disables
 - **Zoom:** layouts reflow at 200% zoom and at 320 px width without horizontal scrolling. Long prompts wrap, never truncate.
 - **Reduced motion:** all non-essential animation is disabled under `prefers-reduced-motion: reduce`.
 - **Color independence:** correct and incorrect states use an icon (check or cross) plus text, not color alone.
+
+---
+
+## 11. Engagement and polish
+
+Everything here is presentation on top of the rules above: scoring, ranking and the prd §8 decisions are unchanged (architecture ADR-010).
+
+### 11.1 Streaks, rank movement and round highlights
+- **Player reveal:** after the result line, a flame chip shows `"3 in a row"` when the streak is 2 or more, and a chip shows `"Up 2 places"` (green) or `"Down 1 place"` (red) when the rank moved. Nothing shows for no movement or on a player's first ranked reveal.
+- **Host reveal:** two callouts above the leaderboard: `"12 of 20 got it right"` and `"Fastest: Priya 1.42s"` (or `"Nobody got this one"`). Leaderboard rows show `▲2` / `▼1` beside the rank (with screen-reader text "up 2") and a flame with the streak count when it is 2 or more.
+- **Avatars:** every player gets a coloured initial bubble whose colour is derived from the name, used in the lobby roster, leaderboard and podium. Purely decorative (`aria-hidden`); the name is always shown as text.
+
+### 11.2 Final screen
+- **Staged podium (host):** when a game finishes live, the podium is laid out 2nd–1st–3rd and revealed 3rd, then 2nd, then 1st, 1.5 s apart, with a **Reveal all** button. The full standings and awards appear with 1st place. Reloading the final screen, or `prefers-reduced-motion`, shows everything at once.
+- **Confetti:** fires on the host when 1st place is revealed, and on a player's phone if they finished in the top 3 (`"Champion!"` / `"You made the podium!"`). Not shown under reduced motion.
+- **Awards (host):** three cards: **Fastest finger** (fastest correct answer of the game), **Longest streak** (needs 2 or more), **Toughest question** (lowest correct percentage). Each has a friendly empty text when nobody qualifies.
+- **Personal stats (player):** best streak and fastest correct answer under the final placement.
+- **Download results (CSV):** host button exporting rank, name, score, correct count, total questions, correct response time and streak. UTF-8 with BOM and CRLF so Excel opens names correctly; names starting with `=`, `+`, `-`, `@` are prefixed with `'` to prevent spreadsheet formula injection.
+
+### 11.3 Sound
+- Short synthesized cues (WebAudio, no files): player join (host lobby), question start, last-5-seconds ticks and a time-up buzz (host), reveal, correct/wrong (player), and a fanfare on the final podium.
+- A speaker toggle sits in the host header and in the player lobby/reveal header. **Default: on for the host screen, off for players** (a room full of beeping phones is noise). The choice persists per role in `localStorage`. Audio starts only after the first tap or key press (browser autoplay rules), and failures are silent.
+
+### 11.4 Host stage extras
+- **Full screen** button and `F` shortcut (hidden where the Fullscreen API is unavailable); the shortcuts help lists N, P and F.
+- **Browser tab titles** follow the screen (`"Lobby K7M9PQ · LiveQuiz"`, `"Q3 · K7M9PQ · LiveQuiz"`, `"Final results · ..."`), so a host with many tabs can find the live one.
+
+### 11.5 Quiz import and export (dashboard)
+- **Export** on each quiz card downloads `<title>.livequiz.json`: `{ format: "livequiz.quiz", version: 1, exportedAt, quiz: { title, questions[] } }`, with questions in order and no ids or timestamps.
+- **Import quiz** in the header accepts that file, or a bare `{ title, questions }` object. Unknown fields are dropped, and content is validated with the same `quizInputSchema` as the API before it is sent, so errors read like `"This quiz can't be imported: Options must be unique (questions › 1 › options)."` Files over 256 KB, non-JSON and files without questions are rejected with their own messages. A successful import shows `Imported "<title>".` and puts the quiz at the top of the list.
+
+### 11.6 Page shell
+- Favicon, `theme-color`, `color-scheme: dark` and a description meta tag in `index.html`.
+

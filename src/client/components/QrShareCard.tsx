@@ -56,8 +56,8 @@ export function QrShareCard({ roomCode, publicBaseUrl }: QrShareCardProps) {
   };
 
   return (
-    <div className="rounded-2xl border border-slate-800 bg-slate-900 p-6 flex flex-col items-center gap-4 text-center">
-      <div className="rounded-xl bg-white p-3">
+    <div className="rounded-2xl shadow-brutal border-2 border-ink bg-card p-6 flex flex-col items-center gap-4 text-center">
+      <div className="border-[3px] border-ink bg-white p-2">
         <QRCodeSVG
           value={joinUrl}
           size={240}
@@ -79,23 +79,23 @@ export function QrShareCard({ roomCode, publicBaseUrl }: QrShareCardProps) {
           readOnly
           value={joinUrl}
           onClick={(e) => e.currentTarget.select()}
-          className="flex-1 min-h-[44px] rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-sm text-slate-200 font-mono"
+          className="flex-1 min-h-[44px] rounded-lg border-2 border-ink bg-white px-3 py-2 text-sm text-ink font-sans font-semibold"
         />
         <button
           type="button"
           onClick={() => void handleCopy()}
-          className="min-h-[44px] rounded-lg bg-indigo-600 hover:bg-indigo-500 px-4 py-2 text-sm font-semibold text-white cursor-pointer shrink-0"
+          className="min-h-[44px] rounded-lg bg-sun hover:bg-sun-soft px-4 py-2 text-sm font-semibold text-ink cursor-pointer shrink-0 border-2 border-ink shadow-brutal-sm font-bold"
         >
           {copied ? 'Copied!' : 'Copy link'}
         </button>
       </div>
 
-      {manualHint && <p className="text-xs text-slate-300">Press Ctrl/Cmd+C to copy</p>}
+      {manualHint && <p className="text-xs text-muted">Press Ctrl/Cmd+C to copy</p>}
 
       {isLocalhost && (
         <div
           role="note"
-          className="w-full max-w-md rounded-xl border border-amber-700/80 bg-amber-950/60 px-4 py-2.5 text-xs text-amber-200 text-left"
+          className="w-full max-w-md rounded-xl border-2 border-ink bg-sun-soft px-4 py-2.5 text-xs text-ink text-left"
         >
           Phones can&apos;t open localhost. Set <code>PUBLIC_URL</code> or open this page using your computer&apos;s
           network address.

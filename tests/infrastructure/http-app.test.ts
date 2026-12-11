@@ -1,6 +1,7 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { brotliCompressSync, gzipSync } from 'node:zlib';
 import request from 'supertest';
 import { afterEach, describe, expect, it } from 'vitest';
 import { QuizService } from '../../src/application/quiz-service.js';
@@ -24,6 +25,7 @@ describe('HTTP REST API', () => {
     trustProxy?: boolean | number | string;
     maxActiveRooms?: number;
     staticDir?: string;
+    auth?: boolean;
   }) {
     const repo = new SqliteQuizRepository(':memory:');
     repos.push(repo);
@@ -40,6 +42,16 @@ describe('HTTP REST API', () => {
       trustProxy: options?.trustProxy,
       staticDir: options?.staticDir,
       clock,
+      auth: options?.auth
+        ? {
+            // Fake verifier: "token-<id>" logs in as user <id>; anything else is rejected.
+            verifier: {
+              verify: async (token: string) =>
+                token.startsWith('token-') ? { userId: token.slice(6), email: `${token.slice(6)}@example.com` } : null,
+            },
+            client: { url: 'https://example.supabase.co', publishableKey: 'sb_publishable_test' },
+          }
+        : undefined,
     });
     return { app, quizService, engine, clock };
   }
@@ -198,5 +210,87 @@ describe('HTTP REST API', () => {
 
     const spaRes = await request(app).get('/host/live/ABCDEF').expect(200);
     expect(spaRes.text).toContain('SPA_INDEX');
+  });
+
+  it('serves pre-compressed assets when the browser accepts them, and plain files otherwise', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'livequiz-static-'));
+    tempDirs.push(dir);
+    writeFileSync(join(dir, 'index.html'), '<!doctype html><html><body>SPA_INDEX</body></html>');
+    mkdirSync(join(dir, 'assets'));
+    writeFileSync(join(dir, 'assets', 'app-abc.js'), 'console.log("plain");');
+    writeFileSync(join(dir, 'assets', 'app-abc.js.br'), brotliCompressSync(Buffer.from('console.log("br");')));
+    writeFileSync(join(dir, 'assets', 'app-abc.js.gz'), gzipSync(Buffer.from('console.log("gz");')));
+
+    const { app } = setupApp({ staticDir: dir });
+
+    const br = await request(app).get('/assets/app-abc.js').set('Accept-Encoding', 'gzip, deflate, br').expect(200);
+    expect(br.headers['content-encoding']).toBe('br');
+    expect(br.headers['content-type']).toMatch(/javascript/);
+    expect(br.headers['cache-control']).toContain('immutable');
+    expect(br.headers['vary']).toContain('Accept-Encoding');
+
+    const gz = await request(app).get('/assets/app-abc.js').set('Accept-Encoding', 'gzip').expect(200);
+    expect(gz.headers['content-encoding']).toBe('gzip');
+    expect(gz.text).toBe('console.log("gz");');
+
+    const plain = await request(app).get('/assets/app-abc.js').set('Accept-Encoding', 'identity').expect(200);
+    expect(plain.headers['content-encoding']).toBeUndefined();
+    expect(plain.text).toBe('console.log("plain");');
+
+    // Odd paths never reach the pre-compressed lookup (they fall through to the SPA shell).
+    const traversal = await request(app).get('/assets/..%2Findex.html').set('Accept-Encoding', 'br');
+    expect(traversal.headers['content-encoding']).toBeUndefined();
+  });
+
+  describe('accounts mode (Supabase Auth)', () => {
+    const quiz = {
+      title: 'Alice quiz',
+      questions: [{ prompt: 'Q?', options: ['A', 'B'], correctIndex: 0, timeLimitSec: 20 }],
+    };
+
+    it('reports login settings and the signed-in account from /api/host/status', async () => {
+      const { app } = setupApp({ auth: true });
+      const anon = await request(app).get('/api/host/status').expect(200);
+      expect(anon.body).toMatchObject({
+        authorized: false,
+        auth: { url: 'https://example.supabase.co', publishableKey: 'sb_publishable_test' },
+        account: null,
+      });
+      const signedIn = await request(app).get('/api/host/status').set('Authorization', 'Bearer token-alice').expect(200);
+      expect(signedIn.body).toMatchObject({ authorized: true, account: { email: 'alice@example.com' } });
+    });
+
+    it('requires a valid login for quizzes and rooms, but keeps the player room check public', async () => {
+      const { app } = setupApp({ auth: true });
+      await request(app).get('/api/quizzes').expect(401);
+      await request(app).get('/api/quizzes').set('Authorization', 'Bearer forged').expect(401);
+      await request(app).post('/api/rooms').send({ quizId: 'x' }).expect(401);
+      await request(app).get('/api/rooms/ABCDEF').expect(200);
+    });
+
+    it('gives each account its own starter quiz and keeps quizzes private to their owner', async () => {
+      const { app } = setupApp({ auth: true });
+      const alice = (r: request.Test) => r.set('Authorization', 'Bearer token-alice');
+      const bob = (r: request.Test) => r.set('Authorization', 'Bearer token-bob');
+
+      const aliceList = await alice(request(app).get('/api/quizzes')).expect(200);
+      expect(aliceList.body.map((q: { title: string }) => q.title)).toEqual(['General Trivia Starter']);
+
+      const created = await alice(request(app).post('/api/quizzes')).send(quiz).expect(201);
+      const id = created.body.id as string;
+
+      const bobList = await bob(request(app).get('/api/quizzes')).expect(200);
+      expect(bobList.body.map((q: { title: string }) => q.title)).toEqual(['General Trivia Starter']);
+
+      await bob(request(app).get(`/api/quizzes/${id}`)).expect(404);
+      await bob(request(app).put(`/api/quizzes/${id}`)).send({ ...quiz, title: 'Hijacked' }).expect(404);
+      await bob(request(app).post(`/api/quizzes/${id}/duplicate`)).expect(404);
+      await bob(request(app).delete(`/api/quizzes/${id}`)).expect(404);
+      await bob(request(app).post('/api/rooms')).send({ quizId: id }).expect(404);
+
+      const own = await alice(request(app).get(`/api/quizzes/${id}`)).expect(200);
+      expect(own.body.title).toBe('Alice quiz');
+      await alice(request(app).post('/api/rooms')).send({ quizId: id }).expect(201);
+    });
   });
 });

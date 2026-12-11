@@ -268,18 +268,20 @@ describe('PlayerArena state machine and recovery', () => {
           totalQuestions: 2,
           totalCorrectResponseMs: 3200,
           podiumTop3: [],
+          bestStreak: 2,
+          fastestCorrectMs: 1400,
         },
       }),
     );
 
     render(<PlayerArena roomCode="K7M9PQ" />);
-    await waitFor(() => expect(screen.getByText(/rank 1 of 10/i)).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole('heading', { name: /rank 1 of 10/i })).toBeInTheDocument());
 
     // room:closed while FINISHED keeps the final card and adds the closed note
     act(() => {
       fake.raw.trigger('room:closed', { reason: 'Session closed by host.' });
     });
-    expect(screen.getByText(/rank 1 of 10/i)).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: /rank 1 of 10/i })).toBeInTheDocument();
     expect(screen.getByText(/the host closed this room/i)).toBeInTheDocument();
     expect(getPlayerSession('K7M9PQ')).toBeNull();
 
@@ -299,5 +301,133 @@ describe('PlayerArena state machine and recovery', () => {
       fake.raw.trigger('player:kicked', { reason: 'You were removed from this room by the host.' });
     });
     expect(screen.getByText(/removed from this room by the host/i)).toBeInTheDocument();
+  });
+
+  const activeQ0Snapshot = (): PlayerHydrationSnapshot => ({
+    phase: 'QUESTION_ACTIVE',
+    quizTitle: 'Demo',
+    totalQuestions: 2,
+    playerCount: 2,
+    maxPlayers: 50,
+    hostConnected: true,
+    totalScore: 0,
+    currentRank: null,
+    activeQuestion: {
+      questionIndex: 0,
+      totalQuestions: 2,
+      prompt: 'Q1 prompt?',
+      options: ['Mars', 'Venus'],
+      timeLimitMs: 15_000,
+      remainingMs: 14_000,
+    },
+    hasAnsweredCurrent: false,
+    selectedOptionIndex: null,
+  });
+
+  it('shows "Time\'s up for this question" and keeps options disabled on ANSWER_WINDOW_CLOSED', async () => {
+    const fake = createFakeSocket();
+    setSocketForTests(fake.socket);
+    fake.emitWithAckMock
+      .mockResolvedValueOnce(makePlayerJoinAck(activeQ0Snapshot()))
+      .mockResolvedValueOnce({ ok: false, error: { code: 'ANSWER_WINDOW_CLOSED', message: 'closed' } });
+
+    render(<PlayerArena roomCode="K7M9PQ" />);
+    await waitFor(() => expect(screen.getByText('Q1 prompt?')).toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole('button', { name: 'Option A: Mars' }));
+    await waitFor(() => expect(screen.getByText(/Time's up for this question/)).toBeInTheDocument());
+    expect(screen.getByRole('button', { name: 'Option B: Venus' })).toHaveAttribute('aria-disabled', 'true');
+  });
+
+  it('does not reopen a question after RATE_LIMITED once the reveal has arrived', async () => {
+    const fake = createFakeSocket();
+    setSocketForTests(fake.socket);
+    fake.emitWithAckMock
+      .mockResolvedValueOnce(makePlayerJoinAck(activeQ0Snapshot()))
+      .mockResolvedValueOnce({ ok: false, error: { code: 'RATE_LIMITED', message: 'slow' } });
+
+    render(<PlayerArena roomCode="K7M9PQ" />);
+    await waitFor(() => expect(screen.getByText('Q1 prompt?')).toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole('button', { name: 'Option A: Mars' }));
+    await waitFor(() => expect(fake.emitWithAckMock).toHaveBeenCalledTimes(2));
+
+    act(() => {
+      fake.raw.trigger('player:round_result', {
+        questionIndex: 0,
+        totalQuestions: 2,
+        prompt: 'Q1 prompt?',
+        options: ['Mars', 'Venus'],
+        correctIndex: 0,
+        selectedOptionIndex: null,
+        isCorrect: false,
+        pointsAwarded: 0,
+        elapsedMs: null,
+        totalScore: 0,
+        rank: 2,
+        totalPlayers: 2,
+        missedDueToLateJoin: false,
+      });
+    });
+    expect(screen.getByRole('heading', { name: "Time's up: 0 pts" })).toBeInTheDocument();
+
+    // The 1 s reopen timer fires after the reveal; it must not bring the question back.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 1_100));
+    });
+    expect(screen.getByRole('heading', { name: "Time's up: 0 pts" })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Option A: Mars' })).not.toBeInTheDocument();
+  });
+
+  it('offers a retry when the rejoin ack times out while the socket stays connected', async () => {
+    const fake = createFakeSocket();
+    setSocketForTests(fake.socket);
+    fake.emitWithAckMock
+      .mockRejectedValueOnce(new Error('operation has timed out'))
+      .mockResolvedValueOnce(makePlayerJoinAck(activeQ0Snapshot()));
+
+    render(<PlayerArena roomCode="K7M9PQ" />);
+    const retry = await screen.findByRole('button', { name: 'Try again' });
+    expect(screen.getByRole('alert')).toHaveTextContent("Couldn't rejoin the room");
+
+    fireEvent.click(retry);
+    await waitFor(() => expect(screen.getByText('Q1 prompt?')).toBeInTheDocument());
+  });
+
+  it('stays on the reveal when the last answer\'s ack arrives after player:round_result', async () => {
+    const fake = createFakeSocket();
+    setSocketForTests(fake.socket);
+    fake.emitWithAckMock
+      .mockResolvedValueOnce(makePlayerJoinAck(activeQ0Snapshot()))
+      .mockImplementationOnce(async () => {
+        // Server order for the answer that auto-closes the round: result first, then the ack.
+        fake.raw.trigger('player:round_result', {
+          questionIndex: 0,
+          totalQuestions: 2,
+          prompt: 'Q1 prompt?',
+          options: ['Mars', 'Venus'],
+          correctIndex: 1,
+          selectedOptionIndex: 0,
+          isCorrect: false,
+          pointsAwarded: 0,
+          elapsedMs: 900,
+          totalScore: 0,
+          rank: 2,
+          totalPlayers: 2,
+          missedDueToLateJoin: false,
+        });
+        return { ok: true, data: { questionIndex: 0, optionIndex: 0 } };
+      });
+
+    render(<PlayerArena roomCode="K7M9PQ" />);
+    await waitFor(() => expect(screen.getByText('Q1 prompt?')).toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole('button', { name: 'Option A: Mars' }));
+    expect(await screen.findByRole('heading', { name: 'Incorrect: 0 pts' })).toBeInTheDocument();
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.getByRole('heading', { name: 'Incorrect: 0 pts' })).toBeInTheDocument();
+    expect(screen.queryByText('Answer locked in', { selector: 'div' })).not.toBeInTheDocument();
   });
 });

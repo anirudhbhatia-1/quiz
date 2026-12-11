@@ -14,6 +14,8 @@ import type { QuizInput, QuizRecord } from '../../domain/types.js';
 import { quizInputSchema } from '../../domain/validation.js';
 import { ApiError, apiFetch } from '../lib/api.js';
 import { Link, navigate } from '../lib/router.js';
+import { toast } from '../lib/toast.js';
+import { useDocumentTitle } from '../lib/useDocumentTitle.js';
 
 const LETTERS = ['A', 'B', 'C', 'D'] as const;
 const TIME_CHIPS = [10, 15, 20, 30, 45, 60] as const;
@@ -64,10 +66,11 @@ function pathKey(path: Array<string | number>): string {
 export interface QuizEditorProps {
   initialQuiz?: QuizInput;
   isEdit?: boolean;
-  onSave: (input: QuizInput) => Promise<void>;
+  /** Resolves 'not_saved' when the save did not happen (e.g. quiz deleted elsewhere), so edits stay protected. */
+  onSave: (input: QuizInput) => Promise<void | 'not_saved'>;
   onCancel: () => void;
   deletedConflict?: boolean;
-  onSaveAsNew?: (input: QuizInput) => Promise<void>;
+  onSaveAsNew?: (input: QuizInput) => Promise<void | 'not_saved'>;
 }
 
 export function QuizEditor({
@@ -79,6 +82,7 @@ export function QuizEditor({
   onSaveAsNew,
 }: QuizEditorProps) {
   const [title, setTitle] = useState(initialQuiz?.title ?? '');
+  useDocumentTitle(isEdit ? `Edit: ${initialQuiz?.title ?? 'quiz'}` : 'New quiz');
   const [questions, setQuestions] = useState<EditorQuestion[]>(() => toEditorQuestions(initialQuiz));
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [summaryError, setSummaryError] = useState<string | null>(null);
@@ -149,15 +153,15 @@ export function QuizEditor({
     return null;
   };
 
-  const runSubmit = async (fn: (input: QuizInput) => Promise<void>) => {
+  const runSubmit = async (fn: (input: QuizInput) => Promise<void | 'not_saved'>) => {
     setSubmitError(null);
     const validated = validateAndFocus(toPayload());
     if (!validated) return;
 
     setSaving(true);
     try {
-      await fn(validated);
-      setDirty(false);
+      const result = await fn(validated);
+      if (result !== 'not_saved') setDirty(false);
     } catch (err) {
       if (err instanceof ApiError) {
         if (err.status === 401) {
@@ -170,6 +174,10 @@ export function QuizEditor({
           }
           setFieldErrors(nextErrors);
           setSummaryError(`Fix ${err.details.length} ${err.details.length === 1 ? 'problem' : 'problems'} before saving.`);
+          const firstKey = pathKey(err.details[0]!.path);
+          const target =
+            fieldRefs.current[firstKey] ?? fieldRefs.current[firstKey.replace(/\.options$/, '.options.0')];
+          target?.focus();
         } else if (err.status >= 500) {
           setSubmitError("Couldn't save. Try again.");
         } else {
@@ -215,32 +223,32 @@ export function QuizEditor({
   };
 
   return (
-    <main className="min-h-screen bg-slate-950 text-slate-100 px-4 py-8">
+    <main className="bg-paper text-ink px-3 py-6 sm:px-6 sm:py-10">
       <div className="mx-auto max-w-3xl">
         <div className="flex items-center justify-between mb-6">
-          <h1 className="text-3xl font-bold text-white">{isEdit ? 'Edit quiz' : 'Create quiz'}</h1>
+          <h1 className="text-3xl uppercase text-ink sm:text-4xl">{isEdit ? 'Edit quiz' : 'Create quiz'}</h1>
         </div>
 
         {summaryError && (
-          <div role="alert" className="mb-4 rounded-xl border border-rose-700 bg-rose-950/60 px-4 py-3 text-sm text-rose-200">
+          <div role="alert" className="mb-4 rounded-xl border-2 border-ink bg-blush px-4 py-3 text-sm text-danger">
             {summaryError}
           </div>
         )}
 
         {submitError && (
-          <div role="alert" className="mb-4 rounded-xl border border-rose-700 bg-rose-950/60 px-4 py-3 text-sm text-rose-200">
+          <div role="alert" className="mb-4 rounded-xl border-2 border-ink bg-blush px-4 py-3 text-sm text-danger">
             {submitError}
           </div>
         )}
 
         {deletedConflict && onSaveAsNew && (
-          <div role="alert" className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-700 bg-amber-950/60 px-4 py-3 text-sm text-amber-200">
+          <div role="alert" className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border-2 border-ink bg-sun-soft px-4 py-3 text-sm text-ink">
             <span>This quiz was deleted. Save as a new quiz?</span>
             <button
               type="button"
               disabled={saving}
               onClick={() => void runSubmit(onSaveAsNew)}
-              className="min-h-[44px] rounded-lg bg-amber-600 hover:bg-amber-500 px-4 py-2 font-semibold text-slate-950 cursor-pointer"
+              className="min-h-[44px] border-2 border-ink bg-sun hover:bg-sun-soft px-4 py-2 font-bold text-ink cursor-pointer shadow-brutal-sm"
             >
               Save as new quiz
             </button>
@@ -248,8 +256,8 @@ export function QuizEditor({
         )}
 
         <form onSubmit={handleSubmit} noValidate className="space-y-6">
-          <div className="rounded-xl border border-slate-800 bg-slate-900 p-5">
-            <label htmlFor="quiz-title-input" className="block text-sm font-medium text-slate-200 mb-1.5">
+          <div className="border-[3px] border-ink bg-card p-4 shadow-brutal sm:p-5">
+            <label htmlFor="quiz-title-input" className="block text-sm font-medium text-ink mb-1.5">
               Quiz title
             </label>
             <input
@@ -264,18 +272,18 @@ export function QuizEditor({
               }}
               aria-invalid={Boolean(fieldErrors.title)}
               aria-describedby={fieldErrors.title ? 'err-title' : undefined}
-              className="w-full rounded-lg bg-slate-800 border border-slate-700 px-3 py-2 text-white focus:outline-none focus:ring-2 focus:ring-indigo-400"
+              className="w-full rounded-lg bg-white border-2 border-ink px-3 py-2 text-ink focus:outline-none focus:bg-sun-soft focus:shadow-brutal-sm"
             />
             <div className="mt-1 flex justify-between text-xs">
               {fieldErrors.title ? (
-                <span id="err-title" className="text-rose-400">
+                <span id="err-title" className="text-danger">
                   {fieldErrors.title}
                 </span>
               ) : (
                 <span />
               )}
               {title.length >= Math.floor(MAX_QUIZ_TITLE_LENGTH * 0.8) && (
-                <span className="text-slate-400 tabular-nums">
+                <span className="text-muted tabular-nums">
                   {title.length}/{MAX_QUIZ_TITLE_LENGTH}
                 </span>
               )}
@@ -292,17 +300,17 @@ export function QuizEditor({
                 <section
                   key={q.clientKey}
                   aria-label={`Question ${qIdx + 1}`}
-                  className="rounded-xl border border-slate-800 bg-slate-900 p-5 space-y-4"
+                  className="border-[3px] border-ink bg-card p-4 space-y-4 shadow-brutal sm:p-5"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <h2 className="text-base font-semibold text-white">Question {qIdx + 1}</h2>
+                    <h2 className="bg-ink px-2.5 py-1 text-base uppercase text-card">Question {qIdx + 1}</h2>
                     <div className="flex items-center gap-2">
                       <button
                         type="button"
                         aria-label={`Move question ${qIdx + 1} up`}
                         disabled={qIdx === 0}
                         onClick={() => moveQuestion(qIdx, -1)}
-                        className="min-h-[44px] rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 disabled:opacity-40 px-3 py-1.5 text-xs font-medium text-slate-200 cursor-pointer"
+                        className="min-h-[44px] rounded-lg border-2 border-ink bg-card hover:bg-sun disabled:opacity-40 px-3 py-1.5 text-xs font-medium text-ink cursor-pointer"
                       >
                         Move up
                       </button>
@@ -311,7 +319,7 @@ export function QuizEditor({
                         aria-label={`Move question ${qIdx + 1} down`}
                         disabled={qIdx === questions.length - 1}
                         onClick={() => moveQuestion(qIdx, 1)}
-                        className="min-h-[44px] rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 disabled:opacity-40 px-3 py-1.5 text-xs font-medium text-slate-200 cursor-pointer"
+                        className="min-h-[44px] rounded-lg border-2 border-ink bg-card hover:bg-sun disabled:opacity-40 px-3 py-1.5 text-xs font-medium text-ink cursor-pointer"
                       >
                         Move down
                       </button>
@@ -323,7 +331,7 @@ export function QuizEditor({
                           markDirty();
                           setQuestions((prev) => prev.filter((_, i) => i !== qIdx));
                         }}
-                        className="min-h-[44px] rounded-lg border border-rose-800/70 bg-rose-950/50 hover:bg-rose-900/60 disabled:opacity-40 px-3 py-1.5 text-xs font-medium text-rose-200 cursor-pointer"
+                        className="min-h-[44px] border-2 border-ink bg-card hover:bg-blush disabled:opacity-40 px-3 py-1.5 text-xs font-bold text-danger cursor-pointer"
                       >
                         Remove
                       </button>
@@ -333,7 +341,7 @@ export function QuizEditor({
                   <div>
                     <label
                       htmlFor={`prompt-${q.clientKey}`}
-                      className="block text-sm font-medium text-slate-200 mb-1"
+                      className="block text-sm font-medium text-ink mb-1"
                     >
                       Question {qIdx + 1} prompt
                     </label>
@@ -349,18 +357,18 @@ export function QuizEditor({
                       }}
                       aria-invalid={Boolean(fieldErrors[promptKey])}
                       aria-describedby={fieldErrors[promptKey] ? `err-${promptKey}` : undefined}
-                      className="w-full rounded-lg bg-slate-800 border border-slate-700 px-3 py-2 text-white focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                      className="w-full rounded-lg bg-white border-2 border-ink px-3 py-2 text-ink focus:outline-none focus:bg-sun-soft focus:shadow-brutal-sm"
                     />
                     <div className="mt-1 flex justify-between text-xs">
                       {fieldErrors[promptKey] ? (
-                        <span id={`err-${promptKey}`} className="text-rose-400">
+                        <span id={`err-${promptKey}`} className="text-danger">
                           {fieldErrors[promptKey]}
                         </span>
                       ) : (
                         <span />
                       )}
                       {q.prompt.length >= Math.floor(MAX_PROMPT_LENGTH * 0.8) && (
-                        <span className="text-slate-400 tabular-nums">
+                        <span className="text-muted tabular-nums">
                           {q.prompt.length}/{MAX_PROMPT_LENGTH}
                         </span>
                       )}
@@ -369,7 +377,7 @@ export function QuizEditor({
 
                   <div className="space-y-2.5">
                     <div className="flex items-center justify-between">
-                      <span className="text-sm font-medium text-slate-200">Options (select one correct answer)</span>
+                      <span className="text-sm font-medium text-ink">Options (select one correct answer)</span>
                       {q.options.length < MAX_OPTIONS_PER_QUESTION && (
                         <button
                           type="button"
@@ -379,7 +387,7 @@ export function QuizEditor({
                               options: [...curr.options, ''],
                             }))
                           }
-                          className="min-h-[44px] rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 px-3 py-1 text-xs font-medium text-indigo-300 cursor-pointer"
+                          className="min-h-[44px] rounded-lg border-2 border-ink bg-card hover:bg-sun px-3 py-1 text-xs font-medium text-ink cursor-pointer"
                         >
                           Add option
                         </button>
@@ -400,7 +408,7 @@ export function QuizEditor({
                               onChange={() =>
                                 updateQuestion(qIdx, (curr) => ({ ...curr, correctIndex: optIdx }))
                               }
-                              className="h-5 w-5 accent-emerald-500 cursor-pointer"
+                              className="h-5 w-5 accent-ink cursor-pointer"
                             />
                             <label htmlFor={`opt-${q.clientKey}-${optIdx}`} className="sr-only">
                               Question {qIdx + 1} option {letter}
@@ -420,8 +428,15 @@ export function QuizEditor({
                                 }));
                               }}
                               aria-invalid={Boolean(fieldErrors[optKey])}
-                              aria-describedby={fieldErrors[optKey] ? `err-${optKey}` : undefined}
-                              className="flex-1 rounded-lg bg-slate-800 border border-slate-700 px-3 py-2 text-white focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                              aria-describedby={
+                                [
+                                  fieldErrors[optKey] ? `err-${optKey}` : '',
+                                  fieldErrors[optionsListKey] ? `err-${optionsListKey}` : '',
+                                ]
+                                  .filter(Boolean)
+                                  .join(' ') || undefined
+                              }
+                              className="flex-1 rounded-lg bg-white border-2 border-ink px-3 py-2 text-ink focus:outline-none focus:bg-sun-soft focus:shadow-brutal-sm"
                             />
                             <button
                               type="button"
@@ -443,21 +458,21 @@ export function QuizEditor({
                                   };
                                 })
                               }
-                              className="min-h-[44px] rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 disabled:opacity-40 px-3 py-1.5 text-xs text-slate-300 cursor-pointer"
+                              className="min-h-[44px] rounded-lg border-2 border-ink bg-card hover:bg-sun disabled:opacity-40 px-3 py-1.5 text-xs text-muted cursor-pointer"
                             >
                               Remove
                             </button>
                           </div>
                           <div className="pl-7 flex justify-between text-xs">
                             {fieldErrors[optKey] ? (
-                              <span id={`err-${optKey}`} className="text-rose-400">
+                              <span id={`err-${optKey}`} className="text-danger">
                                 {fieldErrors[optKey]}
                               </span>
                             ) : (
                               <span />
                             )}
                             {opt.length >= Math.floor(MAX_OPTION_LENGTH * 0.8) && (
-                              <span className="text-slate-400 tabular-nums">
+                              <span className="text-muted tabular-nums">
                                 {opt.length}/{MAX_OPTION_LENGTH}
                               </span>
                             )}
@@ -467,12 +482,14 @@ export function QuizEditor({
                     })}
 
                     {fieldErrors[optionsListKey] && (
-                      <p className="text-xs text-rose-400">{fieldErrors[optionsListKey]}</p>
+                      <p id={`err-${optionsListKey}`} className="text-xs text-danger">
+                        {fieldErrors[optionsListKey]}
+                      </p>
                     )}
                   </div>
 
                   <div>
-                    <span className="block text-sm font-medium text-slate-200 mb-2">Time limit (seconds)</span>
+                    <span className="block text-sm font-medium text-ink mb-2">Time limit (seconds)</span>
                     <div className="flex flex-wrap items-center gap-2">
                       {TIME_CHIPS.map((sec) => (
                         <button
@@ -480,10 +497,10 @@ export function QuizEditor({
                           type="button"
                           aria-pressed={q.timeLimitSec === sec}
                           onClick={() => updateQuestion(qIdx, (curr) => ({ ...curr, timeLimitSec: sec }))}
-                          className={`min-h-[44px] rounded-lg px-3 py-1.5 text-sm font-medium border cursor-pointer ${
+                          className={`min-h-[44px] min-w-[52px] px-3 py-1.5 text-sm font-bold border-2 tabular-nums cursor-pointer ${
                             q.timeLimitSec === sec
-                              ? 'bg-indigo-600 border-indigo-500 text-white'
-                              : 'bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-700'
+                              ? 'bg-ink border-ink text-card'
+                              : 'bg-card border-ink text-ink hover:bg-sun'
                           }`}
                         >
                           {sec}s
@@ -501,15 +518,20 @@ export function QuizEditor({
                         value={Number.isNaN(q.timeLimitSec) ? '' : q.timeLimitSec}
                         onChange={(e) => {
                           const raw = e.target.valueAsNumber;
-                          const rounded = Number.isNaN(raw) ? 0 : Math.round(raw);
+                          // Keep NaN while the field is empty so it can be cleared and retyped;
+                          // validation reports it as a timer error on save.
+                          const rounded = Number.isNaN(raw) ? Number.NaN : Math.round(raw);
                           updateQuestion(qIdx, (curr) => ({ ...curr, timeLimitSec: rounded }));
                         }}
                         aria-invalid={Boolean(fieldErrors[timerKey])}
-                        className="w-24 min-h-[44px] rounded-lg bg-slate-800 border border-slate-700 px-3 py-1.5 text-white tabular-nums focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                        aria-describedby={fieldErrors[timerKey] ? `err-${timerKey}` : undefined}
+                        className="w-24 min-h-[44px] rounded-lg bg-white border-2 border-ink px-3 py-1.5 text-ink tabular-nums focus:outline-none focus:bg-sun-soft focus:shadow-brutal-sm"
                       />
                     </div>
                     {fieldErrors[timerKey] && (
-                      <p className="mt-1 text-xs text-rose-400">{fieldErrors[timerKey]}</p>
+                      <p id={`err-${timerKey}`} className="mt-1 text-xs text-danger">
+                        {fieldErrors[timerKey]}
+                      </p>
                     )}
                   </div>
                 </section>
@@ -524,7 +546,7 @@ export function QuizEditor({
                 markDirty();
                 setQuestions((prev) => [...prev, makeEmptyQuestion()]);
               }}
-              className="w-full min-h-[44px] rounded-xl border border-dashed border-slate-700 bg-slate-900/50 hover:bg-slate-900 py-3 text-sm font-medium text-indigo-300 cursor-pointer"
+              className="w-full min-h-[44px] rounded-xl border-[3px] border-dashed border-ink bg-card hover:bg-sun-soft py-3 font-display text-sm uppercase text-ink cursor-pointer"
             >
               Add question
             </button>
@@ -533,18 +555,18 @@ export function QuizEditor({
           <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
             {confirmDiscard ? (
               <div className="flex items-center gap-2">
-                <span className="text-sm text-amber-200">Discard changes?</span>
+                <span className="text-sm text-ink">Discard changes?</span>
                 <button
                   type="button"
                   onClick={onCancel}
-                  className="min-h-[44px] rounded-lg bg-amber-600 hover:bg-amber-500 px-3 py-2 text-sm font-semibold text-slate-950 cursor-pointer"
+                  className="min-h-[44px] border-2 border-ink bg-tomato hover:bg-tomato-soft px-3 py-2 text-sm font-bold text-ink cursor-pointer shadow-brutal-sm"
                 >
                   Discard
                 </button>
                 <button
                   type="button"
                   onClick={() => setConfirmDiscard(false)}
-                  className="min-h-[44px] rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-sm text-slate-200 cursor-pointer"
+                  className="min-h-[44px] border-2 border-ink bg-card hover:bg-sun px-3 py-2 text-sm font-semibold text-ink cursor-pointer"
                 >
                   Keep editing
                 </button>
@@ -553,7 +575,7 @@ export function QuizEditor({
               <button
                 type="button"
                 onClick={handleCancelClick}
-                className="min-h-[44px] rounded-lg border border-slate-700 bg-slate-900 hover:bg-slate-800 px-4 py-2 text-sm font-medium text-slate-200 cursor-pointer"
+                className="min-h-[44px] rounded-lg border-2 border-ink bg-card hover:bg-sun px-4 py-2 text-sm font-medium text-ink cursor-pointer"
               >
                 Cancel
               </button>
@@ -562,7 +584,7 @@ export function QuizEditor({
             <button
               type="submit"
               disabled={saving}
-              className="min-h-[44px] rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 px-6 py-2 text-sm font-semibold text-white cursor-pointer"
+              className="min-h-[44px] rounded-lg bg-sun hover:bg-sun-soft disabled:opacity-50 px-6 py-2 font-display text-base uppercase text-ink cursor-pointer border-[3px] border-ink shadow-brutal-sm"
             >
               {saving ? 'Saving...' : 'Save quiz'}
             </button>
@@ -578,6 +600,8 @@ export function QuizEditorPage({ quizId }: { quizId?: string }) {
   const [loading, setLoading] = useState(Boolean(quizId));
   const [notFound, setNotFound] = useState(false);
   const [deletedConflict, setDeletedConflict] = useState(false);
+  const [loadError, setLoadError] = useState(false);
+  const [reloadNonce, setReloadNonce] = useState(0);
 
   useEffect(() => {
     if (!quizId) {
@@ -587,6 +611,7 @@ export function QuizEditorPage({ quizId }: { quizId?: string }) {
     let cancelled = false;
     setLoading(true);
     setNotFound(false);
+    setLoadError(false);
 
     void apiFetch<QuizRecord>(`/api/quizzes/${encodeURIComponent(quizId)}`)
       .then((quiz) => {
@@ -599,6 +624,10 @@ export function QuizEditorPage({ quizId }: { quizId?: string }) {
         if (cancelled) return;
         if (err instanceof ApiError && err.status === 404) {
           setNotFound(true);
+        } else {
+          // Network, 5xx or 401: never fall through to an empty editor in edit mode,
+          // or a save would PUT blank content over the real quiz.
+          setLoadError(true);
         }
         setLoading(false);
       });
@@ -606,24 +635,32 @@ export function QuizEditorPage({ quizId }: { quizId?: string }) {
     return () => {
       cancelled = true;
     };
+  }, [quizId, reloadNonce]);
+
+  // After the passcode overlay unlocks, retry a load that failed with 401.
+  useEffect(() => {
+    if (!quizId) return;
+    const onUnlocked = () => setReloadNonce((n) => n + 1);
+    window.addEventListener('livequiz:passcode-unlocked', onUnlocked);
+    return () => window.removeEventListener('livequiz:passcode-unlocked', onUnlocked);
   }, [quizId]);
 
   if (loading) {
     return (
-      <main className="min-h-screen flex items-center justify-center p-6">
-        <p className="text-slate-300">Loading quiz...</p>
+      <main className="min-h-[60vh] flex items-center justify-center p-6">
+        <p className="text-muted">Loading quiz...</p>
       </main>
     );
   }
 
   if (quizId && notFound) {
     return (
-      <main className="min-h-screen flex items-center justify-center p-6">
-        <div className="rounded-xl border border-slate-800 bg-slate-900 p-8 text-center">
-          <h1 className="text-xl font-bold text-white mb-2">Quiz not found</h1>
+      <main className="min-h-[60vh] flex items-center justify-center p-6">
+        <div className="rounded-xl border-2 border-ink bg-card p-8 text-center">
+          <h1 className="text-xl font-bold text-ink mb-2">Quiz not found</h1>
           <Link
             href="/"
-            className="min-h-[44px] inline-flex items-center rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white mt-2"
+            className="min-h-[44px] inline-flex items-center rounded-lg bg-sun px-4 py-2 text-sm font-semibold text-ink mt-2 border-2 border-ink shadow-brutal-sm font-bold"
           >
             Back to dashboard
           </Link>
@@ -632,18 +669,44 @@ export function QuizEditorPage({ quizId }: { quizId?: string }) {
     );
   }
 
-  const handleSave = async (input: QuizInput) => {
+  if (quizId && loadError) {
+    return (
+      <main className="min-h-[60vh] flex items-center justify-center p-6">
+        <div className="rounded-xl border-2 border-ink bg-card p-8 text-center space-y-3">
+          <h1 className="text-xl font-bold text-ink">Couldn&apos;t load this quiz.</h1>
+          <div className="flex justify-center gap-2">
+            <button
+              type="button"
+              onClick={() => setReloadNonce((n) => n + 1)}
+              className="min-h-[44px] rounded-lg bg-sun hover:bg-sun-soft px-4 py-2 text-sm font-semibold text-ink cursor-pointer border-2 border-ink shadow-brutal-sm font-bold"
+            >
+              Retry
+            </button>
+            <Link
+              href="/"
+              className="min-h-[44px] inline-flex items-center rounded-lg border-2 border-ink px-4 py-2 text-sm text-ink"
+            >
+              Back to dashboard
+            </Link>
+          </div>
+        </div>
+      </main>
+    );
+  }
+
+  const handleSave = async (input: QuizInput): Promise<void | 'not_saved'> => {
     if (quizId) {
       try {
         await apiFetch<QuizRecord>(`/api/quizzes/${encodeURIComponent(quizId)}`, {
           method: 'PUT',
           body: JSON.stringify(input),
         });
+        toast('Quiz saved');
         navigate('/');
       } catch (err) {
         if (err instanceof ApiError && err.status === 404) {
           setDeletedConflict(true);
-          return;
+          return 'not_saved';
         }
         throw err;
       }
@@ -652,6 +715,7 @@ export function QuizEditorPage({ quizId }: { quizId?: string }) {
         method: 'POST',
         body: JSON.stringify(input),
       });
+      toast('Quiz created');
       navigate('/');
     }
   };
@@ -661,6 +725,7 @@ export function QuizEditorPage({ quizId }: { quizId?: string }) {
       method: 'POST',
       body: JSON.stringify(input),
     });
+    toast('Saved as a new quiz');
     navigate('/');
   };
 

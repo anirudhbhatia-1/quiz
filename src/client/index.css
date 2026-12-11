@@ -1,7 +1,200 @@
 @import "tailwindcss";
+/* Self-hosted fonts: no third-party request, works on offline LANs, and each file is
+   split by unicode-range so browsers only download the subsets a page actually uses. */
+@import "@fontsource-variable/archivo/wght.css";
+@import "@fontsource/archivo-black/latin-400.css";
+
+/*
+ * Brutal Block theme: warm paper, ink-black 2-3px borders, hard offset shadows,
+ * square corners, pastel answer colours, Archivo Black display type.
+ */
+@theme {
+  --font-sans: 'Archivo Variable', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-display: 'Archivo Black', 'Archivo Variable', ui-sans-serif, system-ui, sans-serif;
+  --font-mono: 'Archivo Black', ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --color-paper: #f2ede1;
+  --color-card: #fffdf6;
+  --color-sunk: #eae3d0;
+  --color-ink: #111111;
+  --color-muted: #45413a;
+  --color-subtle: #5e594f;
+
+  --color-sun: #ffd84d;
+  --color-sun-soft: #fff0b3;
+  --color-tomato: #ff6b4a;
+  --color-tomato-soft: #ff8f75;
+  --color-blush: #ffd9cf;
+  --color-mint: #b8f2c9;
+
+  /* Answer colours (A-D): each also carries a shape and a letter, never colour alone. */
+  --color-sky: #9bc1ff;
+  --color-peach: #ffb27a;
+  --color-sea: #8ee3c8;
+  --color-bubble: #ff9ec7;
+
+  /* Text-safe status inks (>= 4.5:1 on card and paper). */
+  --color-danger: #a3200b;
+  --color-success: #0b6b3a;
+  --color-warn: #8a4b00;
+
+  --radius-xs: 0px;
+  --radius-sm: 0px;
+  --radius-md: 0px;
+  --radius-lg: 0px;
+  --radius-xl: 0px;
+  --radius-2xl: 0px;
+  --radius-3xl: 0px;
+  --radius-4xl: 0px;
+
+  --shadow-brutal: 6px 6px 0 0 #111111;
+  --shadow-brutal-sm: 3px 3px 0 0 #111111;
+}
+
+@layer base {
+  html {
+    background-color: var(--color-paper);
+    color: var(--color-ink);
+    /* Archivo Black ships one weight; never let the browser fake-bold it. */
+    font-synthesis: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  body {
+    font-family: var(--font-sans);
+  }
+  h1,
+  h2 {
+    font-family: var(--font-display);
+    font-weight: 400;
+    letter-spacing: -0.01em;
+  }
+  :focus-visible {
+    outline: 3px solid var(--color-ink);
+    outline-offset: 2px;
+  }
+  ::selection {
+    background: var(--color-sun);
+    color: var(--color-ink);
+  }
+  input::placeholder,
+  textarea::placeholder {
+    color: var(--color-subtle);
+  }
+}
+
+/* Unlayered on purpose: these must beat the utility classes they pair with. */
+/* Pressable: lifts on hover, presses into its shadow on click. */
+@media (prefers-reduced-motion: no-preference) {
+  .shadow-brutal-sm,
+  .shadow-brutal {
+    transition:
+      translate 80ms ease-out,
+      box-shadow 80ms ease-out;
+  }
+}
+:is(button, a).shadow-brutal-sm:not(:disabled):hover {
+  translate: -1px -1px;
+  box-shadow: 4px 4px 0 0 var(--color-ink);
+}
+:is(button, a).shadow-brutal-sm:not(:disabled):active {
+  translate: 3px 3px;
+  box-shadow: none;
+}
+button:disabled {
+  cursor: not-allowed;
+}
+/* Invalid fields stay obvious without relying on colour alone: thicker border + tint. */
+:is(input, textarea, select)[aria-invalid='true'] {
+  border-color: var(--color-danger);
+  border-width: 3px;
+  background-color: var(--color-blush);
+}
 
 @layer utilities {
   .tabular-nums {
     font-variant-numeric: tabular-nums;
   }
+}
+
+/* Respect notches and home bars on phones (index.html sets viewport-fit=cover). */
+body {
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+}
+@media (prefers-reduced-motion: no-preference) {
+  html {
+    scroll-behavior: smooth;
+  }
+  /* Route changes cross-fade and slide (View Transitions API, progressive enhancement). */
+  ::view-transition-old(root) {
+    animation: 160ms ease-in both lq-vt-out;
+  }
+  ::view-transition-new(root) {
+    animation: 240ms cubic-bezier(0.2, 0.8, 0.2, 1) both lq-vt-in;
+  }
+}
+@keyframes lq-vt-out {
+  to { opacity: 0; transform: translateY(-6px); }
+}
+@keyframes lq-vt-in {
+  from { opacity: 0; transform: translateY(10px); }
+}
+
+/* Engagement animations. Every use is wrapped in `motion-safe:` so reduced-motion users get static UI. */
+@keyframes lq-pop-in {
+  0% { transform: scale(0.6); opacity: 0; }
+  70% { transform: scale(1.08); opacity: 1; }
+  100% { transform: scale(1); }
+}
+@keyframes lq-rise {
+  0% { transform: translateY(40px); opacity: 0; }
+  100% { transform: translateY(0); opacity: 1; }
+}
+@keyframes lq-bump {
+  0%, 100% { transform: scale(1); }
+  50% { transform: scale(1.15); }
+}
+@utility animate-pop-in {
+  animation: lq-pop-in 0.45s cubic-bezier(0.2, 0.9, 0.3, 1.3) both;
+}
+@utility animate-rise {
+  animation: lq-rise 0.6s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+@utility animate-bump {
+  animation: lq-bump 0.5s ease-in-out 2;
+}
+@keyframes lq-enter {
+  0% { transform: translateY(14px); opacity: 0; }
+  100% { transform: translateY(0); opacity: 1; }
+}
+@keyframes lq-grow-x {
+  0% { transform: scaleX(0); }
+  100% { transform: scaleX(1); }
+}
+@keyframes lq-toast-in {
+  0% { transform: translateY(24px) scale(0.96); opacity: 0; }
+  100% { transform: translateY(0) scale(1); opacity: 1; }
+}
+@keyframes lq-shake {
+  0%, 100% { transform: translateX(0); }
+  25% { transform: translateX(-2px) rotate(-1deg); }
+  75% { transform: translateX(2px) rotate(1deg); }
+}
+/* Screen or phase change: quick fade + rise. */
+@utility animate-screen-in {
+  animation: lq-enter 0.28s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+/* List items and answer cards; pair with an inline animation-delay to stagger. */
+@utility animate-enter {
+  animation: lq-enter 0.32s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+/* Bars that fill from the left (vote counts, progress). */
+@utility animate-grow-x {
+  transform-origin: left center;
+  animation: lq-grow-x 0.7s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+@utility animate-toast-in {
+  animation: lq-toast-in 0.26s cubic-bezier(0.2, 0.9, 0.3, 1.2) both;
+}
+@utility animate-shake {
+  animation: lq-shake 0.3s ease-in-out infinite;
 }

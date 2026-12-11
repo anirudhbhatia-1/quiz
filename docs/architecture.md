@@ -280,12 +280,12 @@ These must hold after every synchronous engine call. Engine tests should assert 
 4. No two non-kicked players share a `normalizedName`.
 5. At most one submission exists per `(questionIndex, playerId)`.
 6. For every `socketIndex` entry `{ roomCode, role: 'player', playerId }`, `rooms.get(roomCode).players.get(playerId).socketId` equals that socket id. Stale entries are deleted on rebind, kick and close.
-7. A player's committed `score` equals the sum of `pointsAwarded` over their submissions for closed questions (`questionIndex < currentQuestionIndex`, or `<= currentQuestionIndex` when the phase is `QUESTION_REVEAL` or `FINISHED`).
+7. A non-kicked player's committed `score` equals the sum of `pointsAwarded` over their submissions for closed questions (`questionIndex < currentQuestionIndex`, or `<= currentQuestionIndex` when the phase is `QUESTION_REVEAL` or `FINISHED`). A kicked player's score is frozen at the kick: an answer to the question that was open at that moment stays in `submissions` but is never committed (§4.6 `closeActiveQuestion` commits non-kicked players only).
 8. No payload sent to `room:${code}:players` or `room:${code}:host` while `phase === 'QUESTION_ACTIVE'` contains `correctIndex`, `isCorrect`, `pointsAwarded`, or any total that includes the open question.
 
 ### 4.6 `RoomEngine` algorithms (end to end)
 
-Every public method is synchronous, returns `Result<T>` (`{ ok: true, value } | { ok: false, error: { code, message } }`), never throws for expected failures, and updates `room.lastActivityEpochMs = clock.nowEpoch()` on success. Shared helpers:
+Every public method is synchronous, returns `Result<T>` (`{ ok: true, value } | { ok: false, error: { code, message } }`), never throws for expected failures, and updates `room.lastActivityEpochMs = clock.nowEpoch()` on success (including idempotent successes such as a repeat kick, since a host click shows the host is present). Shared helpers:
 
 - `getRoom(code)`: returns `rooms.get(code)` or `ROOM_NOT_FOUND`.
 - `authHost(room, hostToken)`: `safeEqualToken(room.hostToken, hostToken)` or `UNAUTHORIZED_HOST`.
@@ -349,7 +349,7 @@ Checks run in this exact order (the first failure wins). The order is pinned by 
 3. `phase === 'LOBBY' || phase === 'FINISHED'` -> `INVALID_PHASE`.
 4. `questionIndex !== currentQuestionIndex` -> `STALE_QUESTION`.
 5. `phase === 'QUESTION_REVEAL'` -> `ANSWER_WINDOW_CLOSED` (the host ended the question, or the timer fired).
-6. `optionIndex >= q.options.length` -> `VALIDATION_ERROR`.
+6. `optionIndex` not an integer, `< 0`, or `>= q.options.length` -> `VALIDATION_ERROR` (the gateway schema already guarantees an integer 0..3; the engine re-checks as defence in depth).
 7. `submissions.has(key)` -> `ALREADY_ANSWERED`.
 8. `rawElapsed = clock.nowMono() - questionOpenedMonoMs`; `rawElapsed > questionTimeLimitMs + LATE_GRACE_MS` -> `ANSWER_WINDOW_CLOSED`. This covers the case where the timer callback is delayed by event-loop load: the elapsed check is authoritative, not the phase.
 9. `elapsedMs = Math.min(Math.max(Math.round(rawElapsed), 0), questionTimeLimitMs)`, `isCorrect = optionIndex === q.correctIndex`, `pointsAwarded = calculateQuestionScore({ isCorrect, elapsedMs, timeLimitMs })`.
@@ -777,8 +777,21 @@ When `sessionToken` is present, `displayName` is ignored: a player cannot rename
 `LeaderboardEntry`:
 ```ts
 { playerId: string; displayName: string; score: number; correctCount: number;
-  totalCorrectResponseMs: number; lastRoundPoints: number; rank: number; connected: boolean }
+  totalCorrectResponseMs: number; lastRoundPoints: number; rank: number; connected: boolean;
+  streak: number;              // consecutive correct answers up to the latest reveal
+  rankChange: number | null }  // places gained (+) / lost (-) at the latest reveal; null before a player's first ranked reveal
 ```
+
+**Engagement fields (presentation only, ADR-010).** These are derived from committed results in `closeActiveQuestion` and never change scoring or ranking:
+
+| Payload | Added fields |
+| --- | --- |
+| `question:reveal` (`HostRevealPayload`) | `correctCount: number`; `fastestCorrect: { displayName; elapsedMs } \| null` (non-kicked players only) |
+| `player:round_result` | `streak: number` (0 after a miss on an eligible question; a late joiner's missed questions neither break nor extend it); `rankChange: number \| null` |
+| `game:finished` (`HostFinishedPayload`) | `awards: { fastestAnswer: { displayName; elapsedMs; questionIndex } \| null; longestStreak: { displayName; streak } \| null` (needs ≥ 2, ties go to the earliest joiner); `toughestQuestion: { questionIndex; prompt; correctPct } \| null` (lowest correct share among eligible players; ties go to the earlier question) `}` |
+| `player:game_finished` | `bestStreak: number`; `fastestCorrectMs: number \| null` |
+
+Kicked players are excluded from every award and from `fastestCorrect`. Rank movement is stored at close, so a kick during the reveal re-sends the same `rankChange` values.
 Naming: the internal field is `score`, and player-facing payloads call the same value `totalScore`.
 
 ### 7.4 Reconnect hydration (`PlayerHydrationSnapshot` and `HostHydrationSnapshot`)
@@ -1106,3 +1119,5 @@ One line per notable event, as JSON to stdout: `room_created`, `game_started`, `
   One player maps to exactly one live socket. A newer join with the same token wins, and the older socket is told and detached. This keeps `socketIndex` a strict 1:1 mapping (invariant 6) and makes the "late disconnect from a stale socket" race harmless.
 - **ADR-009: `room:status` (players) is separate from `room:lobby_update` (host).**
   Players only need counts and `hostConnected`. Keeping the roster (with kickable `playerId`s) on the host channel shrinks fan-out and avoids exposing other players' ids.
+- **ADR-010: Engagement stats are derived, never scored.**
+  Streaks, rank movement, fastest answers and end-of-game awards make the game livelier but must not change the scoring rules in §4.6 or the pending product decisions in prd §8. They are computed from committed results at question close (so they cannot leak correctness early) and ride on existing events as extra fields; no new events or commands were added. Sounds, confetti and the staged podium are client-only and respect `prefers-reduced-motion` and a per-role mute toggle.

@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { ApiError, apiFetch } from '../lib/api.js';
-import { setHostPasscode } from '../lib/session.js';
+import { clearHostPasscode, setHostPasscode } from '../lib/session.js';
 
 interface HostStatus {
   passcodeRequired: boolean;
@@ -40,10 +40,24 @@ export function PasscodeGate({ children }: { children: ReactNode }) {
           setHasUnlockedOnce(true);
           setShowOverlay(false);
         } else {
+          // A stored passcode that no longer works would count as a failed attempt on
+          // every later request; drop it so only the user's next try is counted.
+          clearHostPasscode();
           setShowOverlay(true);
         }
-      } catch {
+      } catch (err) {
         if (cancelled) return;
+        if (err instanceof ApiError && err.status === 429) {
+          // Rate limited (usually by a stale stored passcode). Retrying every 3 s would
+          // keep this IP blocked, so show the gate with the cooldown instead.
+          clearHostPasscode();
+          setStatus({ passcodeRequired: true, authorized: false, publicBaseUrl: null });
+          setNetworkError(false);
+          setShowOverlay(true);
+          setCooldownUntil(Date.now() + 60_000);
+          setFormError('Too many attempts. Wait a minute and try again.');
+          return;
+        }
         setNetworkError(true);
         retryTimer = setTimeout(() => {
           void loadStatus();
@@ -74,6 +88,7 @@ export function PasscodeGate({ children }: { children: ReactNode }) {
     const tick = () => {
       const left = Math.max(0, Math.ceil((cooldownUntil - Date.now()) / 1000));
       setCooldownRemaining(left);
+      if (left === 0) setCooldownUntil(0); // re-runs this effect, which stops the interval
     };
     tick();
     const id = setInterval(tick, 500);
@@ -97,6 +112,8 @@ export function PasscodeGate({ children }: { children: ReactNode }) {
         setHasUnlockedOnce(true);
         setShowOverlay(false);
         setPasscodeInput('');
+        // Lets pages that failed with 401 (e.g. the quiz editor's load) retry.
+        window.dispatchEvent(new CustomEvent('livequiz:passcode-unlocked'));
       } else {
         setFormError('Incorrect passcode. Try again.');
       }
@@ -113,14 +130,14 @@ export function PasscodeGate({ children }: { children: ReactNode }) {
   };
 
   const gateForm = (
-    <div className="w-full max-w-md rounded-2xl bg-slate-900 border border-slate-700 p-6 shadow-xl">
-      <h2 id="passcode-dialog-title" className="text-xl font-bold text-white mb-2">
+    <div className="w-full max-w-md rounded-2xl bg-card border-2 border-ink p-6 shadow-brutal">
+      <h1 id="passcode-dialog-title" className="text-xl font-bold text-ink mb-2">
         Host passcode required
-      </h2>
-      <p className="text-sm text-slate-300 mb-4">Enter the host passcode to manage quizzes and open rooms.</p>
+      </h1>
+      <p className="text-sm text-muted mb-4">Enter the host passcode to manage quizzes and open rooms.</p>
       <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
         <div>
-          <label htmlFor="host-passcode-input" className="block text-sm font-medium text-slate-200 mb-1">
+          <label htmlFor="host-passcode-input" className="block text-sm font-medium text-ink mb-1">
             Host passcode
           </label>
           <input
@@ -129,19 +146,19 @@ export function PasscodeGate({ children }: { children: ReactNode }) {
             autoComplete="current-password"
             value={passcodeInput}
             onChange={(e) => setPasscodeInput(e.target.value)}
-            className="w-full rounded-lg bg-slate-800 border border-slate-600 px-3 py-2 text-white focus:outline-none focus:ring-2 focus:ring-indigo-400"
+            className="w-full rounded-lg bg-white border-2 border-ink px-3 py-2 text-ink focus:outline-none focus:bg-sun-soft focus:shadow-brutal-sm"
             autoFocus
           />
         </div>
         {formError && (
-          <p role="alert" className="text-sm text-rose-400">
+          <p role="alert" className="text-sm text-danger">
             {formError}
           </p>
         )}
         <button
           type="submit"
           disabled={!passcodeInput.trim() || checking || cooldownRemaining > 0}
-          className="w-full min-h-[44px] rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 px-4 py-2 font-semibold text-white cursor-pointer"
+          className="w-full min-h-[44px] rounded-lg bg-sun hover:bg-sun-soft disabled:opacity-50 px-4 py-2 font-semibold text-ink cursor-pointer border-2 border-ink shadow-brutal-sm font-bold"
         >
           {checking ? 'Checking...' : cooldownRemaining > 0 ? `Wait ${cooldownRemaining}s` : 'Unlock'}
         </button>
@@ -151,10 +168,10 @@ export function PasscodeGate({ children }: { children: ReactNode }) {
 
   if (networkError && !status) {
     return (
-      <main className="min-h-screen flex items-center justify-center p-6">
-        <div className="rounded-xl bg-slate-900 border border-slate-700 p-6 text-center">
-          <h1 className="text-lg font-semibold text-white mb-2">Connecting</h1>
-          <p className="text-slate-300">Can&apos;t reach the server. Retrying...</p>
+      <main className="min-h-[60vh] flex items-center justify-center p-6">
+        <div className="rounded-xl bg-card border-2 border-ink p-6 text-center">
+          <h1 className="text-lg font-semibold text-ink mb-2">Connecting</h1>
+          <p className="text-muted">Can&apos;t reach the server. Retrying...</p>
         </div>
       </main>
     );
@@ -162,8 +179,8 @@ export function PasscodeGate({ children }: { children: ReactNode }) {
 
   if (!status && !hasUnlockedOnce) {
     return (
-      <main className="min-h-screen flex items-center justify-center p-6">
-        <p className="text-slate-300">Loading...</p>
+      <main className="min-h-[60vh] flex items-center justify-center p-6">
+        <p className="text-muted">Loading...</p>
       </main>
     );
   }
@@ -175,8 +192,8 @@ export function PasscodeGate({ children }: { children: ReactNode }) {
         <div
           className={
             hasUnlockedOnce
-              ? 'fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-6'
-              : 'min-h-screen flex items-center justify-center p-6'
+              ? 'fixed inset-0 z-50 flex items-center justify-center bg-ink/60 p-6'
+              : 'min-h-[60vh] flex items-center justify-center p-6'
           }
           role="dialog"
           aria-modal="true"

@@ -20,15 +20,28 @@ export interface Clock {
   clearTimeout(handle: ReturnType<typeof setTimeout>): void;
 }
 
+/**
+ * Quiz storage. Every quiz belongs to one owner (a Supabase user id, or LOCAL_OWNER_ID in
+ * passcode mode); reads and writes for another owner's quiz behave exactly like "not found".
+ */
 export interface QuizRepository {
-  listSummaries(): QuizSummary[];
-  findById(id: string): QuizRecord | null;
-  create(input: QuizInput): QuizRecord;
-  update(id: string, input: QuizInput): QuizRecord | null;
-  delete(id: string): boolean;
-  count(): number;
-  getMeta(key: string): string | null;
-  setMeta(key: string, value: string): void;
+  listSummaries(ownerId: string): Promise<QuizSummary[]>;
+  findById(id: string, ownerId: string): Promise<QuizRecord | null>;
+  create(ownerId: string, input: QuizInput): Promise<QuizRecord>;
+  update(id: string, ownerId: string, input: QuizInput): Promise<QuizRecord | null>;
+  delete(id: string, ownerId: string): Promise<boolean>;
+  count(ownerId: string): Promise<number>;
+  getMeta(key: string): Promise<string | null>;
+  setMeta(key: string, value: string): Promise<void>;
+  close(): Promise<void>;
+}
+
+/** Owner of every quiz when accounts are off (no Supabase Auth configured). */
+export const LOCAL_OWNER_ID = 'local';
+
+/** Verifies a host's login token; null means "not logged in". */
+export interface AuthVerifier {
+  verify(accessToken: string): Promise<{ userId: string; email: string | null } | null>;
 }
 
 export interface RoomBroadcaster {
