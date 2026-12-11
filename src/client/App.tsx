@@ -1,7 +1,10 @@
 import { PasscodeGate } from './components/PasscodeGate.js';
 import { matchRoute, usePathname } from './lib/router.js';
 import { HostDashboard } from './pages/HostDashboard.js';
+import { HostLiveStage } from './pages/HostLiveStage.js';
 import { NotFound } from './pages/NotFound.js';
+import { PlayerArena } from './pages/PlayerArena.js';
+import { PlayerJoin } from './pages/PlayerJoin.js';
 import { QuizEditorPage } from './pages/QuizEditor.js';
 
 export function App() {
@@ -28,13 +31,11 @@ export function App() {
         </PasscodeGate>
       );
     case 'host_live':
+      return <HostLiveStage roomCode={route.code} />;
     case 'player_join':
+      return <PlayerJoin initialCode={route.code} />;
     case 'player_arena':
-      return (
-        <main className="min-h-screen flex items-center justify-center p-6">
-          <h1 className="text-xl font-bold text-white">Loading stage...</h1>
-        </main>
-      );
+      return <PlayerArena roomCode={route.code} />;
     case 'not_found':
       return <NotFound />;
   }
